@@ -270,6 +270,50 @@
     (t/is (clojure.string/includes? redirect (sto/object->relative-path object)))))
 
 ;; ----------------------------------------------------------------
+;; Tests: objects-handler — content disposition
+;; ----------------------------------------------------------------
+
+(t/deftest objects-handler-svg-served-as-attachment
+  ;; A stored SVG carries user provided markup and is served from the
+  ;; application origin, so the response marks it as an attachment and the
+  ;; browser does not render it as a document.
+  (let [storage  (-> (:app.storage/storage th/*system*)
+                     (configure-storage-backend))
+        cfg      (make-handler-cfg storage)
+        object   (sto/put-object! storage {::sto/content (sto/content "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+                                           :bucket "file-media-object"
+                                           :content-type "image/svg+xml"})
+        request  {:path-params {:id (str (:id object))}}
+        response (assets/objects-handler cfg request)
+        headers  (::yres/headers response)]
+    (t/is (= 204 (::yres/status response)))
+    (t/is (= "image/svg+xml" (get headers "content-type")))
+    (t/is (= "attachment" (get headers "content-disposition")))))
+
+(t/deftest objects-handler-content-disposition-on-every-bucket
+  ;; Every bucket served by this handler holds user provided bytes, so the
+  ;; attachment disposition is not conditional on the bucket.
+  (let [storage  (-> (:app.storage/storage th/*system*)
+                     (configure-storage-backend))
+        cfg      (make-handler-cfg storage)
+        profile  (th/create-profile* 1)]
+
+    (doseq [bucket ["file-media-object"
+                    "file-object-thumbnail"
+                    "team-font-variant"
+                    "file-data-fragment"
+                    "organization"
+                    "profile"
+                    "tempfile"]]
+      (t/testing (str "bucket: " bucket)
+        (let [object   (create-storage-object! storage bucket "some data")
+              request  {:path-params {:id (str (:id object))}
+                        ::session/profile-id (:id profile)}
+              response (assets/objects-handler cfg request)]
+          (t/is (= "attachment" (get (::yres/headers response) "content-disposition"))
+                (str "bucket " bucket " should be served as attachment")))))))
+
+;; ----------------------------------------------------------------
 ;; Tests: objects-handler — cache headers
 ;; ----------------------------------------------------------------
 
