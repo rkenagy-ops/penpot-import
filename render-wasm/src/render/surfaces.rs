@@ -14,11 +14,12 @@ use std::collections::{HashMap, HashSet};
 const TEXTURES_CACHE_CAPACITY: usize = 1024;
 const TEXTURES_BATCH_DELETE: usize = 256;
 
-// This is the amount of extra space we're going to give to all the surfaces to render shapes.
-// If it's too big it could affect performance.
+// Per-tile blur/shadow spill into the paint surface. Also used as the
+// outer pad when Current covers a multi-tile region.
 const TILE_SIZE: i32 = tiles::TILE_SIZE as i32;
 const TILE_SIZE_MULTIPLIER: i32 = 2;
 const TILE_MARGIN_SIZE: i32 = TILE_SIZE * TILE_SIZE_MULTIPLIER / 4;
+/// Drawable 512² for the legacy single-tile path (content starts after margins).
 const TILE_DRAWABLE_RECT: IRect = IRect {
     left: TILE_MARGIN_SIZE,
     top: TILE_MARGIN_SIZE,
@@ -27,7 +28,60 @@ const TILE_DRAWABLE_RECT: IRect = IRect {
 };
 const DOC_ATLAS_MAX_DIM: i32 = 4096;
 
-pub fn get_cache_size(viewbox: &Viewbox, interest: i32) -> skia::ISize {
+/// Pixel size for Current + layer surfaces: viewport plus interest ring and
+/// blur margins. Default size after window resize / restore from paint-once.
+pub fn paint_surface_dims(
+    viewport_w: i32,
+    viewport_h: i32,
+    interest_tiles: i32,
+    tile_size_px: i32,
+    max_texture_size: i32,
+) -> skia::ISize {
+    let interest = interest_tiles.max(0);
+    let tile = tile_size_px.max(1);
+    let margin = tile * TILE_SIZE_MULTIPLIER / 4;
+    let pad = interest * tile + margin;
+    let min_dim = tile + 2 * margin;
+    let w = (viewport_w + 2 * pad).clamp(min_dim, max_texture_size);
+    let h = (viewport_h + 2 * pad).clamp(min_dim, max_texture_size);
+    skia::ISize::new(w, h)
+}
+
+/// Exact Current size needed for a paint-once doc region at `scale` (+ blur margins).
+pub fn compute_paint_region_need_dims(
+    render_area: skia::Rect,
+    scale: f32,
+    margins: skia::ISize,
+) -> skia::ISize {
+    let need_w = (render_area.width() * scale).ceil() as i32 + 2 * margins.width;
+    let need_h = (render_area.height() * scale).ceil() as i32 + 2 * margins.height;
+    skia::ISize::new(need_w.max(1), need_h.max(1))
+}
+
+/// GPU→GPU copy of `src` from `from` into `dst` on `to_canvas`, without
+/// `image_snapshot` (avoids per-tile sync stalls on WebGL).
+fn draw_surface_src_rect_to_dst(
+    from: &mut skia::Surface,
+    to_canvas: &skia::Canvas,
+    src: skia::Rect,
+    dst: skia::Rect,
+    sampling: skia::SamplingOptions,
+) {
+    if src.is_empty() || dst.is_empty() {
+        return;
+    }
+    to_canvas.save();
+    to_canvas.clip_rect(dst, None, true);
+    let sx = dst.width() / src.width();
+    let sy = dst.height() / src.height();
+    to_canvas.translate((dst.left, dst.top));
+    to_canvas.scale((sx, sy));
+    to_canvas.translate((-src.left, -src.top));
+    from.draw(to_canvas, (0.0, 0.0), sampling, None);
+    to_canvas.restore();
+}
+
+pub fn get_cache_size(viewbox: &Viewbox, interest: i32, tile_size_px: i32) -> skia::ISize {
     // First we retrieve the extended area of the viewport that we could render.
     let TileRect(isx, isy, iex, iey) =
         tiles::get_tiles_for_viewbox_with_interest(viewbox, interest);
@@ -36,8 +90,8 @@ pub fn get_cache_size(viewbox: &Viewbox, interest: i32) -> skia::ISize {
     let dy = if isy.signum() != iey.signum() { 1 } else { 0 };
 
     (
-        ((iex - isx).abs() + dx) * TILE_SIZE,
-        ((iey - isy).abs() + dy) * TILE_SIZE,
+        ((iex - isx).abs() + dx) * tile_size_px,
+        ((iey - isy).abs() + dy) * tile_size_px,
     )
         .into()
 }
@@ -104,6 +158,15 @@ impl DocAtlas {
             doc_bounds: None,
             tile_doc_rects: HashMap::default(),
         })
+    }
+
+    /// Drop all document-space pixels and tile rects.
+    pub fn reset(&mut self) {
+        self.surface.canvas().clear(skia::Color::TRANSPARENT);
+        self.origin = skia::Point::new(0.0, 0.0);
+        self.size = skia::ISize::new(0, 0);
+        self.scale = 1.0;
+        self.tile_doc_rects.clear();
     }
 
     // TODO: delete one docatlas is optional
@@ -238,17 +301,20 @@ impl DocAtlas {
         Ok(())
     }
 
-    fn blit_tile_image_into_atlas(
+    /// Blit a Current-surface drawable rect into the doc atlas without
+    /// `image_snapshot` (GPU→GPU draw; avoids per-tile sync stalls).
+    fn blit_current_drawable_into_atlas(
         &mut self,
         gpu_state: &mut GpuState,
-        tile_image: &skia::Image,
+        current: &mut skia::Surface,
+        drawable_src: skia::Rect,
         tile_doc_rect: skia::Rect,
+        sampling: skia::SamplingOptions,
     ) -> Result<()> {
-        if tile_doc_rect.is_empty() {
+        if tile_doc_rect.is_empty() || drawable_src.is_empty() {
             return Ok(());
         }
 
-        // Clamp to document bounds (if any) and compute a matching source-rect in tile pixels.
         let mut clipped_doc_rect = tile_doc_rect;
         if let Some(bounds) = self.doc_bounds {
             if !clipped_doc_rect.intersect(bounds) {
@@ -261,7 +327,6 @@ impl DocAtlas {
 
         self.ensure_atlas_contains(gpu_state, clipped_doc_rect)?;
 
-        // Destination is document-space rect mapped into atlas pixel coords.
         let dst = skia::Rect::from_xywh(
             (clipped_doc_rect.left - self.origin.x) * self.scale,
             (clipped_doc_rect.top - self.origin.y) * self.scale,
@@ -269,24 +334,18 @@ impl DocAtlas {
             clipped_doc_rect.height() * self.scale,
         );
 
-        // Compute source rect in tile_image pixel coordinates.
-        let img_w = tile_image.width() as f32;
-        let img_h = tile_image.height() as f32;
         let tw = tile_doc_rect.width().max(1.0);
         let th = tile_doc_rect.height().max(1.0);
-
-        let sx = ((clipped_doc_rect.left - tile_doc_rect.left) / tw) * img_w;
-        let sy = ((clipped_doc_rect.top - tile_doc_rect.top) / th) * img_h;
-        let sw = (clipped_doc_rect.width() / tw) * img_w;
-        let sh = (clipped_doc_rect.height() / th) * img_h;
-        let src = skia::Rect::from_xywh(sx, sy, sw, sh);
-
-        self.surface.canvas().draw_image_rect(
-            tile_image,
-            Some((&src, skia::canvas::SrcRectConstraint::Fast)),
-            dst,
-            &skia::Paint::default(),
+        let dw = drawable_src.width();
+        let dh = drawable_src.height();
+        let src = skia::Rect::from_xywh(
+            drawable_src.left + ((clipped_doc_rect.left - tile_doc_rect.left) / tw) * dw,
+            drawable_src.top + ((clipped_doc_rect.top - tile_doc_rect.top) / th) * dh,
+            (clipped_doc_rect.width() / tw) * dw,
+            (clipped_doc_rect.height() / th) * dh,
         );
+
+        draw_surface_src_rect_to_dst(current, self.surface.canvas(), src, dst, sampling);
         Ok(())
     }
 
@@ -435,7 +494,13 @@ pub struct Surfaces {
     // Tracks which surfaces have content (dirty flag bitmask)
     dirty_surfaces: u32,
     extra_tile_dims: skia::ISize,
+    /// Device-pixel size of one atlas tile sprite (512 interactive / 512*dpr full).
+    tile_size_px: i32,
     dpr: f32,
+    /// When true, accumulate draw_into wall time (ZOOM-PERF diagnosis).
+    paint_diag: bool,
+    draw_into_ms: i32,
+    draw_into_n: u32,
 }
 
 #[allow(dead_code)]
@@ -444,14 +509,18 @@ impl Surfaces {
         (width, height): (i32, i32),
         sampling_options: skia::SamplingOptions,
         tile_dims: skia::ISize,
+        interest_tiles: i32,
     ) -> Result<Self> {
         let gpu_state = get_gpu_state();
+        let max_texture_size = gpu_state.max_texture_size();
+        let tile_size_px = tile_dims.width.max(1);
 
-        let extra_tile_dims = skia::ISize::new(
-            tile_dims.width * TILE_SIZE_MULTIPLIER,
-            tile_dims.height * TILE_SIZE_MULTIPLIER,
-        );
-        let margins = skia::ISize::new(extra_tile_dims.width / 4, extra_tile_dims.height / 4);
+        // Current + layers cover viewport + interest + blur margins so a
+        // paint-once region pass needs no surface recreate on zoom.
+        let extra_tile_dims =
+            paint_surface_dims(width, height, interest_tiles, tile_size_px, max_texture_size);
+        let margin = tile_size_px * TILE_SIZE_MULTIPLIER / 4;
+        let margins = skia::ISize::new(margin, margin);
 
         let target = gpu_state.create_target_surface(width, height)?;
         let filter = gpu_state.create_surface_with_isize("filter".to_string(), extra_tile_dims)?;
@@ -459,7 +528,6 @@ impl Surfaces {
         let backbuffer =
             gpu_state.create_surface_with_dimensions("backbuffer".to_string(), width, height)?;
 
-        let max_texture_size = gpu_state.max_texture_size();
         let tile_atlas = gpu_state.create_surface_with_dimensions(
             "tile_atlas".to_string(),
             max_texture_size,
@@ -479,13 +547,13 @@ impl Surfaces {
             gpu_state.create_surface_with_isize("shape_fills".to_string(), extra_tile_dims)?;
         let shape_strokes =
             gpu_state.create_surface_with_isize("shape_strokes".to_string(), extra_tile_dims)?;
-        let export = gpu_state.create_surface_with_isize("export".to_string(), extra_tile_dims)?;
+        let export = gpu_state.create_surface_with_isize("export".to_string(), tile_dims)?;
 
         let ui = gpu_state.create_surface_with_dimensions("ui".to_string(), width, height)?;
         let debug = gpu_state.create_surface_with_dimensions("debug".to_string(), width, height)?;
 
         // 512, why not?
-        let tiles = TileTextureCache::new(tile_atlas.width(), 512);
+        let tiles = TileTextureCache::new(tile_atlas.width(), tile_size_px, 512);
         let atlas = DocAtlas::try_new()?;
         Ok(Self {
             target,
@@ -513,12 +581,93 @@ impl Surfaces {
             margins,
             dirty_surfaces: 0,
             extra_tile_dims,
-            dpr: 1.0,
+            tile_size_px,
+            dpr: tile_size_px as f32 / tiles::TILE_SIZE_BASE,
+            paint_diag: false,
+            draw_into_ms: 0,
+            draw_into_n: 0,
         })
     }
 
-    pub fn set_dpr(&mut self, dpr: f32) {
+    pub fn tile_size_px(&self) -> i32 {
+        self.tile_size_px
+    }
+
+    fn tile_drawable_rect(&self) -> IRect {
+        IRect {
+            left: self.margins.width,
+            top: self.margins.height,
+            right: self.margins.width + self.tile_size_px,
+            bottom: self.margins.height + self.tile_size_px,
+        }
+    }
+
+    pub fn set_view_dpr(&mut self, dpr: f32) -> Result<()> {
         self.dpr = dpr;
+        Ok(())
+    }
+
+    /// Update atlas sprite size for content-quality LOD. Does **not** resize
+    /// Current; paint-once shrinks Current to the region via
+    /// [`Self::resize_paint_surfaces_to`].
+    pub fn set_raster_tile_size(&mut self, tile_size_px: i32) -> Result<()> {
+        let tile_size_px = tile_size_px.max(1);
+        if tile_size_px == self.tile_size_px {
+            return Ok(());
+        }
+        let t0 = performance::get_time();
+        let old = self.tile_size_px;
+        let margin = tile_size_px * TILE_SIZE_MULTIPLIER / 4;
+        self.tile_size_px = tile_size_px;
+        self.margins = skia::ISize::new(margin, margin);
+        // Rebuild atlas packer for the new sprite size; keep Current as-is.
+        self.tiles = TileTextureCache::new(self.tile_atlas.width(), tile_size_px, 512);
+        self.tile_atlas_image = None;
+        if self.paint_diag {
+            println!(
+                "[ZOOM-PERF] set_raster_tile_size {}→{} {}ms | {}",
+                old,
+                tile_size_px,
+                performance::get_time() - t0,
+                self.surfaces_size_summary()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_dpr(&mut self, dpr: f32) -> Result<()> {
+        self.dpr = dpr;
+        let new_tile_px = tiles::tile_size_px_i32(dpr);
+        self.set_raster_tile_size(new_tile_px)
+    }
+
+    pub fn invalidate_tile_cache(&mut self) {
+        let t0 = performance::get_time();
+        // Drop tile sprites only. Keep DocAtlas pixels — zoom-out preview
+        // (`draw_atlas_to_backbuffer`) scales that document-space coverage.
+        // Resetting it here emptied the atlas and broke continuous zoom preview.
+        self.clear_tile_sprites();
+        if self.paint_diag {
+            println!(
+                "[ZOOM-PERF] invalidate_tile_cache {}ms | {}",
+                performance::get_time() - t0,
+                self.surfaces_size_summary()
+            );
+        }
+    }
+
+    /// Drop tile-atlas sprites and their doc rects without touching DocAtlas.
+    /// Used mid-zoom so `draw_combined` cannot overlay sprites from the old
+    /// grid while the DocAtlas backdrop still scales correctly.
+    pub fn clear_tile_sprites(&mut self) {
+        self.tiles.clear();
+        self.tile_atlas_image = None;
+        self.tile_atlas.canvas().clear(skia::Color::TRANSPARENT);
+        self.atlas.tile_doc_rects.clear();
+    }
+
+    pub fn was_rendered_without_atlas_slot(&self, tile: Tile) -> bool {
+        self.tiles.was_rendered_without_slot(tile)
     }
 
     pub fn clear_tiles(&mut self) {
@@ -531,14 +680,20 @@ impl Surfaces {
         tile_viewbox: &TileViewbox,
         background: skia::Color,
     ) {
+        let t0 = performance::get_time();
         self.tiles.update(viewbox, tile_viewbox);
+        let t_upd = performance::get_time();
+        let mut snap_ms = 0;
         if self.tiles.needs_snapshot() || self.tile_atlas_image.is_none() {
+            let t_s = performance::get_time();
             self.tile_atlas_image = Some(self.tile_atlas.image_snapshot());
             self.tiles.snapshot();
+            snap_ms = performance::get_time() - t_s;
         }
         let Some(atlas_image) = self.tile_atlas_image.as_ref() else {
             return;
         };
+        let t_draw = performance::get_time();
         let canvas = self.backbuffer.canvas();
         canvas.clear(background);
         canvas.draw_atlas(
@@ -551,6 +706,18 @@ impl Surfaces {
             None,
             None,
         );
+        if self.paint_diag {
+            println!(
+                "[ZOOM-PERF] draw_tile_atlas_to_bb update={}ms snapshot={}ms draw={}ms total={}ms atlas={}x{} | {}",
+                t_upd - t0,
+                snap_ms,
+                performance::get_time() - t_draw,
+                performance::get_time() - t0,
+                self.tile_atlas.width(),
+                self.tile_atlas.height(),
+                self.surfaces_size_summary()
+            );
+        }
     }
 
     /// Draw the persistent atlas onto the backbuffer using the current viewbox transform.
@@ -593,6 +760,9 @@ impl Surfaces {
 
     /// Fast pan/zoom preview: draw the doc atlas as backdrop, then overlay HQ
     /// cached tile textures placed via their stored document rects (pan + scale).
+    ///
+    /// During zoom (`zoom_changed`), callers should use [`Self::draw_atlas_to_backbuffer`]
+    /// alone: tile sprites are keyed to the previous world-tile grid and streak.
     pub fn draw_combined_atlas_to_backbuffer(
         &mut self,
         viewbox: &Viewbox,
@@ -646,11 +816,101 @@ impl Surfaces {
         self.margins
     }
 
-    pub fn resize(&mut self, new_width: i32, new_height: i32) -> Result<()> {
+    pub fn resize(
+        &mut self,
+        new_width: i32,
+        new_height: i32,
+        interest_tiles: i32,
+    ) -> Result<()> {
         let gpu_state = get_gpu_state();
 
         self.reset_from_target(gpu_state.create_target_surface(new_width, new_height)?)?;
+        self.resize_paint_surfaces(new_width, new_height, interest_tiles)?;
         Ok(())
+    }
+
+    /// Recreate Current + layer surfaces for the viewport (+ interest pad).
+    pub fn resize_paint_surfaces(
+        &mut self,
+        viewport_w: i32,
+        viewport_h: i32,
+        interest_tiles: i32,
+    ) -> Result<()> {
+        let max_texture_size = get_gpu_state().max_texture_size();
+        let dims = paint_surface_dims(
+            viewport_w,
+            viewport_h,
+            interest_tiles,
+            self.tile_size_px,
+            max_texture_size,
+        );
+        self.resize_paint_surfaces_to(dims)
+    }
+
+    /// Recreate Current + Fills/Strokes/shadows/Filter to an exact pixel size.
+    /// Used to shrink paint-once to the region (avoids clearing/flushing a
+    /// HiDPI-sized Current when soft settle only needs ~viewport@zoom pixels).
+    pub fn resize_paint_surfaces_to(&mut self, dims: skia::ISize) -> Result<()> {
+        let max_texture_size = get_gpu_state().max_texture_size();
+        let min_dim = self.tile_size_px + 2 * self.margins.width;
+        let dims = skia::ISize::new(
+            dims.width.clamp(min_dim, max_texture_size),
+            dims.height.clamp(min_dim, max_texture_size),
+        );
+        if dims == self.extra_tile_dims {
+            return Ok(());
+        }
+        let t0 = performance::get_time();
+        let old = self.extra_tile_dims;
+        self.extra_tile_dims = dims;
+        let margin = self.tile_size_px * TILE_SIZE_MULTIPLIER / 4;
+        self.margins = skia::ISize::new(margin, margin);
+
+        let recreate = |name: &str, surface: &mut skia::Surface| -> Result<()> {
+            *surface = surface
+                .new_surface_with_dimensions(dims)
+                .ok_or(Error::CriticalError(format!(
+                    "Failed to recreate {name} surface"
+                )))?;
+            Ok(())
+        };
+
+        recreate("current", &mut self.current)?;
+        recreate("filter", &mut self.filter)?;
+        recreate("drop_shadows", &mut self.drop_shadows)?;
+        recreate("inner_shadows", &mut self.inner_shadows)?;
+        recreate("text_drop_shadows", &mut self.text_drop_shadows)?;
+        recreate("shape_fills", &mut self.shape_fills)?;
+        recreate("shape_strokes", &mut self.shape_strokes)?;
+        self.clear_all_dirty();
+        if self.paint_diag {
+            println!(
+                "[ZOOM-PERF] resize_paint_surfaces {}x{}→{}x{} {}ms | {}",
+                old.width,
+                old.height,
+                dims.width,
+                dims.height,
+                performance::get_time() - t0,
+                self.surfaces_size_summary()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn paint_surface_size(&self) -> skia::ISize {
+        self.extra_tile_dims
+    }
+
+    pub fn tile_margin_size() -> i32 {
+        TILE_MARGIN_SIZE
+    }
+
+    pub fn single_tile_drawable_rect() -> IRect {
+        TILE_DRAWABLE_RECT
+    }
+
+    pub fn current_tile_drawable_rect(&self) -> IRect {
+        self.tile_drawable_rect()
     }
 
     pub fn snapshot(&mut self, id: SurfaceId) -> skia::Image {
@@ -759,6 +1019,11 @@ impl Surfaces {
 
     pub fn draw_into(&mut self, from: SurfaceId, to: SurfaceId, paint: Option<&skia::Paint>) {
         let sampling_options = self.sampling_options;
+        let t0 = if self.paint_diag {
+            performance::get_time()
+        } else {
+            0
+        };
 
         self.get_mut(from).clone().draw(
             self.canvas_and_mark_dirty(to),
@@ -766,6 +1031,74 @@ impl Surfaces {
             sampling_options,
             paint,
         );
+
+        if self.paint_diag {
+            self.draw_into_ms += performance::get_time() - t0;
+            self.draw_into_n += 1;
+        }
+    }
+
+    pub fn set_paint_diag(&mut self, enabled: bool) {
+        self.paint_diag = enabled;
+        if enabled {
+            self.draw_into_ms = 0;
+            self.draw_into_n = 0;
+        }
+    }
+
+    pub fn reset_paint_diag_counters(&mut self) {
+        self.draw_into_ms = 0;
+        self.draw_into_n = 0;
+    }
+
+    pub fn paint_diag_summary(&self) -> String {
+        format!(
+            "current={}x{} draw_into={}ms n={} | {}",
+            self.current.width(),
+            self.current.height(),
+            self.draw_into_ms,
+            self.draw_into_n,
+            self.surfaces_size_summary()
+        )
+    }
+
+    /// All GPU surface sizes relevant to HiDPI stalls (Current pad, atlas, cache).
+    pub fn surfaces_size_summary(&self) -> String {
+        let tile = self.tile_size_px.max(1);
+        let atlas_side = self.tile_atlas.width();
+        let slots = (atlas_side / tile) * (atlas_side / tile);
+        format!(
+            "tile_px={} margins={}x{} slots~{} dpr={:.2} current={}x{} fills={}x{} strokes={}x{} drop={}x{} inner={}x{} text_drop={}x{} filter={}x{} bb={}x{} target={}x{} cache={}x{} tile_atlas={}x{} extra={}x{}",
+            self.tile_size_px,
+            self.margins.width,
+            self.margins.height,
+            slots,
+            self.dpr,
+            self.current.width(),
+            self.current.height(),
+            self.shape_fills.width(),
+            self.shape_fills.height(),
+            self.shape_strokes.width(),
+            self.shape_strokes.height(),
+            self.drop_shadows.width(),
+            self.drop_shadows.height(),
+            self.inner_shadows.width(),
+            self.inner_shadows.height(),
+            self.text_drop_shadows.width(),
+            self.text_drop_shadows.height(),
+            self.filter.width(),
+            self.filter.height(),
+            self.backbuffer.width(),
+            self.backbuffer.height(),
+            self.target.width(),
+            self.target.height(),
+            self.cache.width(),
+            self.cache.height(),
+            self.tile_atlas.width(),
+            self.tile_atlas.height(),
+            self.extra_tile_dims.width,
+            self.extra_tile_dims.height,
+        )
     }
 
     pub fn cache_dimensions(&self) -> skia::ISize {
@@ -827,28 +1160,24 @@ impl Surfaces {
     pub fn update_render_context(&mut self, render_area: skia::Rect, scale: f32) {
         let translation = self.get_render_context_translation(render_area, scale);
 
-        // When context changes (zoom/pan/tile), clear all render surfaces first
-        // to remove any residual content from previous tiles, then mark as dirty
-        // so they get redrawn with new transformations
+        // When context changes (zoom/pan/tile), clear intermediate surfaces so
+        // residual content from the previous tile cannot leak into the next.
         let surface_ids = SurfaceId::Fills as u32
             | SurfaceId::Strokes as u32
             | SurfaceId::InnerShadows as u32
             | SurfaceId::TextDropShadows as u32
             | SurfaceId::DropShadows as u32;
 
-        // Clear surfaces before updating transformations to remove residual content
         self.apply_mut(surface_ids, |s| {
             s.canvas().clear(skia::Color::TRANSPARENT);
         });
 
-        // Mark all render surfaces as dirty so they get redrawn
-        self.mark_dirty(SurfaceId::Fills);
-        self.mark_dirty(SurfaceId::Strokes);
-        self.mark_dirty(SurfaceId::InnerShadows);
-        self.mark_dirty(SurfaceId::TextDropShadows);
-        self.mark_dirty(SurfaceId::DropShadows);
+        // Dirty means "has content to composite", not "transform was updated".
+        // After a clear the surfaces are empty; leaving them dirty made the
+        // first `draw_shape_surface_stack_into` on each tile blit empty
+        // Fills/Strokes/shadows into Current (useless GPU ops / ops-task noise).
+        self.clear_dirty(surface_ids);
 
-        // Update transformations
         self.apply_mut(surface_ids, |s| {
             let canvas = s.canvas();
             canvas.reset_matrix();
@@ -981,8 +1310,8 @@ impl Surfaces {
             .ok_or(Error::CriticalError("Failed to create surface".to_string()))?;
         self.cache.canvas().reset_matrix();
         self.cache.canvas().translate((
-            (interest_area_threshold * TILE_SIZE) as f32,
-            (interest_area_threshold * TILE_SIZE) as f32,
+            (interest_area_threshold * self.tile_size_px) as f32,
+            (interest_area_threshold * self.tile_size_px) as f32,
         ));
         Ok(())
     }
@@ -990,17 +1319,36 @@ impl Surfaces {
     pub fn resize_cache_from_viewbox(
         &mut self,
         viewbox: &Viewbox,
-        cached_viewbox: &Viewbox,
+        _cached_viewbox: &Viewbox,
         interest_area_threshold: i32,
     ) -> Result<()> {
-        let viewbox_cache_size = get_cache_size(viewbox, interest_area_threshold);
-        let cached_viewbox_cache_size = get_cache_size(cached_viewbox, interest_area_threshold);
-        // Only resize cache if the new size is larger than the cached size
-        // This avoids unnecessary surface recreations when the cache size decreases
-        if viewbox_cache_size.width > cached_viewbox_cache_size.width
-            || viewbox_cache_size.height > cached_viewbox_cache_size.height
-        {
-            return self.resize_cache(viewbox_cache_size, interest_area_threshold);
+        let needed = get_cache_size(viewbox, interest_area_threshold, self.tile_size_px);
+        let current_w = self.cache.width();
+        let current_h = self.cache.height();
+        // Grow against the *actual* GPU surface. Comparing only to
+        // `get_cache_size(cached_viewbox)` re-allocated the same (~100+ MiB)
+        // cache on every progressive zoom/pan frame while `cached_viewbox`
+        // still lagged behind a surface that had already grown.
+        let new_w = needed.width.max(current_w);
+        let new_h = needed.height.max(current_h);
+        if new_w > current_w || new_h > current_h {
+            let t0 = performance::get_time();
+            let result = self.resize_cache(
+                skia::ISize::new(new_w, new_h),
+                interest_area_threshold,
+            );
+            if self.paint_diag {
+                println!(
+                    "[ZOOM-PERF] resize_cache {}x{}→{}x{} {}ms | {}",
+                    current_w,
+                    current_h,
+                    new_w,
+                    new_h,
+                    performance::get_time() - t0,
+                    self.surfaces_size_summary()
+                );
+            }
+            return result;
         }
         Ok(())
     }
@@ -1197,37 +1545,91 @@ impl Surfaces {
         skip_cache_surface: bool,
         tile_doc_rect: skia::Rect,
     ) {
+        self.draw_current_src_into_tile_atlas(
+            tile_viewbox,
+            tile,
+            tile_rect,
+            skip_cache_surface,
+            tile_doc_rect,
+            skia::Rect::from(self.tile_drawable_rect()),
+        );
+    }
+
+    /// Upload an arbitrary Current src rect (region paint-once crop) into the atlases.
+    pub fn draw_current_src_into_tile_atlas(
+        &mut self,
+        tile_viewbox: &TileViewbox,
+        tile: &Tile,
+        tile_rect: &skia::Rect,
+        skip_cache_surface: bool,
+        tile_doc_rect: skia::Rect,
+        src: skia::Rect,
+    ) {
         let gpu_state = get_gpu_state();
-        let rect = TILE_DRAWABLE_RECT;
+        let sampling = self.sampling_options;
 
-        let tile_image_opt = self.current.image_snapshot_with_bounds(rect);
-        if let Some(tile_image) = tile_image_opt {
-            if !skip_cache_surface {
-                // Draw to cache surface for render_from_cache
-                self.cache.canvas().draw_image_rect(
-                    &tile_image,
-                    None,
-                    tile_rect,
-                    &skia::Paint::default(),
-                );
-            }
+        // DocAtlas + tile atlas via Surface::draw (no image_snapshot sync).
+        let _ = self.atlas.blit_current_drawable_into_atlas(
+            gpu_state,
+            &mut self.current,
+            src,
+            tile_doc_rect,
+            sampling,
+        );
+        self.atlas.tile_doc_rects.insert(*tile, tile_doc_rect);
 
-            // Incrementally update persistent 1:1 atlas in document space.
-            // `tile_doc_rect` is in world/document coordinates (1 unit == 1 px at 100%).
-            let _ = self
-                .atlas
-                .blit_tile_image_into_atlas(gpu_state, &tile_image, tile_doc_rect);
-            self.atlas.tile_doc_rects.insert(*tile, tile_doc_rect);
-
-            // Draws current tile into tile atlas
-            let tile_ref = self.tiles.add(tile_viewbox, tile);
-            self.tile_atlas.canvas().draw_image_rect(
-                &tile_image,
-                None,
-                tile_ref.rect,
-                &skia::Paint::default(),
+        if let Some(tile_ref) = self.tiles.add(tile_viewbox, tile) {
+            let dst = tile_ref.rect;
+            let mut current = self.current.clone();
+            draw_surface_src_rect_to_dst(
+                &mut current,
+                self.tile_atlas.canvas(),
+                src,
+                dst,
+                sampling,
             );
         }
+
+        if !skip_cache_surface {
+            // Optional legacy Cache surface fill (debug). Pan/zoom preview
+            // uses DocAtlas + tile-atlas textures via render_from_cache.
+            let mut current = self.current.clone();
+            draw_surface_src_rect_to_dst(
+                &mut current,
+                self.cache.canvas(),
+                src,
+                *tile_rect,
+                sampling,
+            );
+        }
+    }
+
+    /// Pixel size needed for a paint-once region at `scale` (includes margins).
+    pub fn paint_region_need_dims(&self, render_area: skia::Rect, scale: f32) -> skia::ISize {
+        compute_paint_region_need_dims(render_area, scale, self.margins)
+    }
+
+    /// Whether a doc-space region fits the **GPU max texture** at `scale`
+    /// (Current may be resized to the region before painting).
+    pub fn region_fits_paint_surface(&self, render_area: skia::Rect, scale: f32) -> bool {
+        let need = self.paint_region_need_dims(render_area, scale);
+        let max = get_gpu_state().max_texture_size();
+        need.width <= max && need.height <= max
+    }
+
+    /// Pixel rect inside Current for a tile given the region `render_area` and scale.
+    pub fn tile_drawable_src_in_region(
+        &self,
+        tile_doc_rect: skia::Rect,
+        render_area: skia::Rect,
+        scale: f32,
+    ) -> skia::Rect {
+        let x = self.margins.width as f32 + (tile_doc_rect.left - render_area.left) * scale;
+        let y = self.margins.height as f32 + (tile_doc_rect.top - render_area.top) * scale;
+        // At view scale this is `512 * dpr`; do not hardcode TILE_SIZE_BASE.
+        let w = tile_doc_rect.width() * scale;
+        let h = tile_doc_rect.height() * scale;
+        skia::Rect::from_xywh(x, y, w, h)
     }
 
     pub fn has_cached_tile_surface(&self, tile: Tile) -> bool {
@@ -1266,7 +1668,7 @@ impl Surfaces {
         let canvas = scratch.canvas();
         canvas.clear(skia::Color::TRANSPARENT);
 
-        let tile_size = tiles::get_tile_size(scale);
+        let tile_size = tiles::get_tile_size(scale, self.dpr);
         let tr = tiles::get_tiles_for_rect(src_doc_bounds, tile_size);
         let ix0 = src_irect.left as f32;
         let iy0 = src_irect.top as f32;
@@ -1275,7 +1677,7 @@ impl Surfaces {
         for ty in tr.y1()..=tr.y2() {
             for tx in tr.x1()..=tr.x2() {
                 let tile = Tile(tx, ty);
-                let tile_doc = tiles::get_tile_rect(tile, scale);
+                let tile_doc = tiles::get_tile_rect(tile, scale, self.dpr);
                 let mut clip_doc = tile_doc;
                 if !clip_doc.intersect(src_doc_bounds) || clip_doc.is_empty() {
                     continue;
@@ -1362,42 +1764,33 @@ impl Surfaces {
         draw_on_cache: DrawOnCache,
     ) {
         let sampling_options = self.sampling_options;
-        let src_rect = IRect::from_xywh(
-            self.margins.width,
-            self.margins.height,
-            self.current.width() - TILE_SIZE_MULTIPLIER * self.margins.width,
-            self.current.height() - TILE_SIZE_MULTIPLIER * self.margins.height,
+        // Current is viewport-sized for paint-once regions. During interactive
+        // drag we still paint one tile into the top-left padded slot; blit only
+        // that slot or we wipe the rest of Target with cleared Current pixels.
+        let pad = (TILE_SIZE + 2 * TILE_MARGIN_SIZE) as f32;
+        let src = skia::Rect::from_xywh(0.0, 0.0, pad, pad);
+        let dst = skia::Rect::from_xywh(
+            tile_rect.left - TILE_MARGIN_SIZE as f32,
+            tile_rect.top - TILE_MARGIN_SIZE as f32,
+            pad,
+            pad,
         );
-        let src_rect_f = skia::Rect::from(src_rect);
 
-        let backbuffer_canvas = self.backbuffer.canvas();
-
-        // Draw background
-        // let mut paint = skia::Paint::default();
-        // paint.set_color(color);
-        // backbuffer_canvas.draw_rect(tile_rect, &paint);
-
-        // Draw current surface directly to target (no snapshot)
-        self.current.draw(
-            backbuffer_canvas,
-            (
-                tile_rect.left - src_rect_f.left,
-                tile_rect.top - src_rect_f.top,
-            ),
+        draw_surface_src_rect_to_dst(
+            &mut self.current,
+            self.backbuffer.canvas(),
+            src,
+            dst,
             sampling_options,
-            None,
         );
 
-        // Also draw to cache for render_from_cache
         if draw_on_cache == DrawOnCache::Yes {
-            self.current.draw(
+            draw_surface_src_rect_to_dst(
+                &mut self.current,
                 self.cache.canvas(),
-                (
-                    tile_rect.left - src_rect_f.left,
-                    tile_rect.top - src_rect_f.top,
-                ),
+                src,
+                dst,
                 sampling_options,
-                None,
             );
         }
     }
@@ -1406,8 +1799,10 @@ impl Surfaces {
     /// Used by `rebuild_tiles` (full rebuild). For shallow rebuilds that preserve
     /// the cache canvas for scaled previews, use `invalidate_tile_cache` instead.
     pub fn remove_cached_tiles(&mut self, color: skia::Color) {
-        self.tiles.clear();
-        self.atlas.tile_doc_rects.clear();
+        self.clear_tile_sprites();
+        // Full rebuild path: also drop DocAtlas. Zoom-end uses
+        // `invalidate_tile_cache` instead so zoom preview keeps coverage.
+        self.atlas.reset();
         self.cache.canvas().clear(color);
     }
 
@@ -1415,12 +1810,6 @@ impl Surfaces {
     /// This forces all tiles to be re-rendered, but preserves the cache canvas
     /// so that `render_from_cache` can still show a scaled preview of the old
     /// content while new tiles are being rendered.
-    pub fn invalidate_tile_cache(&mut self) {
-        self.tiles.clear();
-        self.atlas.tile_doc_rects.clear();
-        self.tile_atlas_image = None;
-    }
-
     pub fn gc(&mut self) {
         self.tiles.gc();
     }
@@ -1550,10 +1939,13 @@ pub struct TileTextureCache {
     tile_size: f32,
     is_updated: bool,
     provider: TileAtlasTextureProvider,
-    transforms: Vec<skia::RSXform>,
-    textures: Vec<skia::Rect>,
+    pub transforms: Vec<skia::RSXform>,
+    pub textures: Vec<skia::Rect>,
     grid: HashMap<Tile, TileAtlasTextureRef>,
     removed: HashSet<Tile>,
+    /// Interest tiles drawn without an atlas slot. Pending scheduler skips them;
+    /// `has()` stays false until they get a real sprite.
+    rendered_without_slot: HashSet<Tile>,
 }
 
 pub struct AtlasDrawBatch {
@@ -1568,24 +1960,26 @@ impl AtlasDrawBatch {
 }
 
 impl TileTextureCache {
-    pub fn new(texture_size: i32, capacity: usize) -> Self {
+    pub fn new(texture_size: i32, tile_size_px: i32, capacity: usize) -> Self {
         Self {
-            tile_size: tiles::TILE_SIZE,
+            tile_size: tile_size_px as f32,
             is_updated: false,
-            provider: TileAtlasTextureProvider::new(texture_size, TILE_SIZE),
+            provider: TileAtlasTextureProvider::new(texture_size, tile_size_px),
             transforms: Vec::with_capacity(capacity),
             textures: Vec::with_capacity(capacity),
             grid: HashMap::with_capacity(capacity),
             removed: HashSet::with_capacity(capacity),
+            rendered_without_slot: HashSet::with_capacity(capacity),
         }
     }
 
     fn gc(&mut self) {
-        // Make a real remove
-        for tile in self.removed.iter() {
+        let removed: Vec<Tile> = self.removed.iter().copied().collect();
+        for tile in removed.iter() {
             if let Some(tile_ref) = self.grid.remove(tile) {
                 self.provider.deallocate(tile_ref);
             }
+            self.removed.remove(tile);
         }
     }
 
@@ -1598,9 +1992,13 @@ impl TileTextureCache {
     }
 
     fn gc_non_visible(&mut self, tile_viewbox: &TileViewbox) {
+        self.gc_non_visible_limited(tile_viewbox, TEXTURES_BATCH_DELETE);
+    }
+
+    fn gc_non_visible_limited(&mut self, tile_viewbox: &TileViewbox, limit: usize) {
         let marked: Vec<_> = self
             .grid
-            .iter_mut()
+            .iter()
             .filter_map(|(tile, _)| {
                 if !tile_viewbox.is_visible(tile) {
                     Some(*tile)
@@ -1608,13 +2006,14 @@ impl TileTextureCache {
                     None
                 }
             })
-            .take(TEXTURES_BATCH_DELETE)
+            .take(limit)
             .collect();
 
         for tile in marked.iter() {
             if let Some(tile_ref) = self.grid.remove(tile) {
                 self.provider.deallocate(tile_ref);
             }
+            self.removed.remove(tile);
         }
     }
 
@@ -1638,6 +2037,12 @@ impl TileTextureCache {
         }
 
         let offset = viewbox.get_offset();
+        let device_tile = tiles::device_tile_size_px(viewbox.dpr);
+        let scale = if self.tile_size > 0.0 {
+            device_tile / self.tile_size
+        } else {
+            1.0
+        };
         let mut index = 0;
         for y in tile_viewbox.visible_rect.top()..=tile_viewbox.visible_rect.bottom() {
             for x in tile_viewbox.visible_rect.left()..=tile_viewbox.visible_rect.right() {
@@ -1651,8 +2056,14 @@ impl TileTextureCache {
                     continue;
                 }
 
-                self.transforms[index].tx = x as f32 * self.tile_size - offset.x;
-                self.transforms[index].ty = y as f32 * self.tile_size - offset.y;
+                self.transforms[index] = skia::RSXform::new(
+                    scale,
+                    0.0,
+                    (
+                        x as f32 * device_tile - offset.x,
+                        y as f32 * device_tile - offset.y,
+                    ),
+                );
 
                 self.textures[index].set_ltrb(
                     tile_ref.rect.left,
@@ -1693,7 +2104,7 @@ impl TileTextureCache {
                 let doc_rect = tile_doc_rects
                     .get(&tile)
                     .copied()
-                    .unwrap_or_else(|| tiles::get_tile_rect(tile, s));
+                    .unwrap_or_else(|| tiles::get_tile_rect(tile, s, viewbox.dpr));
                 if doc_rect.is_empty() || !doc_rect.intersects(view_doc) {
                     continue;
                 }
@@ -1707,8 +2118,6 @@ impl TileTextureCache {
             }
         }
 
-        // Cached tiles from a previous zoom level use indices outside visible_rect;
-        // place them via their stored document rect, not the current grid walk above.
         for (&tile, tile_ref) in &self.grid {
             if tile_viewbox.is_visible(&tile) || self.removed.contains(&tile) {
                 continue;
@@ -1717,7 +2126,7 @@ impl TileTextureCache {
             let doc_rect = tile_doc_rects
                 .get(&tile)
                 .copied()
-                .unwrap_or_else(|| tiles::get_tile_rect(tile, s));
+                .unwrap_or_else(|| tiles::get_tile_rect(tile, s, viewbox.dpr));
             if doc_rect.is_empty() || !doc_rect.intersects(view_doc) {
                 continue;
             }
@@ -1740,10 +2149,22 @@ impl TileTextureCache {
         self.grid.contains_key(&tile) && !self.removed.contains(&tile)
     }
 
-    pub fn add(&mut self, tile_viewbox: &TileViewbox, tile: &Tile) -> TileAtlasTextureRef {
-        // Evict against the real slot count (`provider.length`), not the
-        // hardcoded capacity — otherwise the guard never fires and the atlas
-        // fills up until `allocate()` has no slot left.
+    pub fn was_rendered_without_slot(&self, tile: Tile) -> bool {
+        self.rendered_without_slot.contains(&tile)
+    }
+
+    pub fn add(&mut self, tile_viewbox: &TileViewbox, tile: &Tile) -> Option<TileAtlasTextureRef> {
+        if let Some(existing) = self.grid.get(tile).cloned() {
+            if !self.removed.contains(tile) {
+                self.rendered_without_slot.remove(tile);
+                return Some(existing);
+            }
+            if let Some(tile_ref) = self.grid.remove(tile) {
+                self.provider.deallocate(tile_ref);
+            }
+            self.removed.remove(tile);
+        }
+
         let capacity = self.provider.length.min(TEXTURES_CACHE_CAPACITY);
 
         if self.grid.len() >= capacity {
@@ -1751,18 +2172,58 @@ impl TileTextureCache {
             self.gc_non_visible(tile_viewbox);
         }
 
-        let Some(tile_ref) = self.provider.allocate() else {
-            panic!("Tile texture allocation failed {}:{}", tile.0, tile.1);
-        };
-
-        self.grid.insert(*tile, tile_ref.clone());
-
-        if self.removed.contains(tile) {
-            self.removed.remove(tile);
+        if let Some(tile_ref) = self.provider.allocate() {
+            self.grid.insert(*tile, tile_ref.clone());
+            self.rendered_without_slot.remove(tile);
+            self.is_updated = true;
+            return Some(tile_ref);
         }
 
-        self.is_updated = true;
-        tile_ref.clone()
+        self.gc();
+        self.gc_non_visible_limited(tile_viewbox, usize::MAX);
+        if let Some(tile_ref) = self.provider.allocate() {
+            self.grid.insert(*tile, tile_ref.clone());
+            self.rendered_without_slot.remove(tile);
+            self.is_updated = true;
+            return Some(tile_ref);
+        }
+
+        if tile_viewbox.is_visible(tile) {
+            if let Some(victim) = self.farthest_visible_victim(tile_viewbox, tile) {
+                if let Some(tile_ref) = self.grid.remove(&victim) {
+                    self.provider.deallocate(tile_ref);
+                }
+                self.removed.remove(&victim);
+                self.rendered_without_slot.insert(victim);
+            }
+            if let Some(tile_ref) = self.provider.allocate() {
+                self.grid.insert(*tile, tile_ref.clone());
+                self.rendered_without_slot.remove(tile);
+                self.is_updated = true;
+                return Some(tile_ref);
+            }
+        }
+
+        self.rendered_without_slot.insert(*tile);
+        None
+    }
+
+    fn farthest_visible_victim(
+        &self,
+        tile_viewbox: &TileViewbox,
+        keep: &Tile,
+    ) -> Option<Tile> {
+        let cx = (tile_viewbox.visible_rect.left() + tile_viewbox.visible_rect.right()) / 2;
+        let cy = (tile_viewbox.visible_rect.top() + tile_viewbox.visible_rect.bottom()) / 2;
+        self.grid
+            .keys()
+            .filter(|t| *t != keep && tile_viewbox.is_visible(t) && !self.removed.contains(t))
+            .max_by_key(|t| {
+                let dx = t.0 - cx;
+                let dy = t.1 - cy;
+                dx * dx + dy * dy
+            })
+            .copied()
     }
 
     pub fn get(&mut self, tile: Tile) -> Option<&TileAtlasTextureRef> {
@@ -1780,12 +2241,19 @@ impl TileTextureCache {
         }
         self.is_updated = true;
         self.removed.insert(tile);
+        self.rendered_without_slot.remove(&tile);
     }
 
     pub fn clear(&mut self) {
-        for k in self.grid.keys() {
-            self.removed.insert(*k);
+        // Free GPU atlas slots immediately so DPR-scaled (few) slots are not stuck.
+        let keys: Vec<Tile> = self.grid.keys().copied().collect();
+        for tile in keys {
+            if let Some(tile_ref) = self.grid.remove(&tile) {
+                self.provider.deallocate(tile_ref);
+            }
         }
+        self.removed.clear();
+        self.rendered_without_slot.clear();
         self.is_updated = true;
     }
 }

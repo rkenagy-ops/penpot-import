@@ -22,7 +22,7 @@ use skia_safe::{self as skia, Matrix, RRect, Rect};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use options::RenderOptions;
+use options::{ContentQuality, RenderOptions};
 pub use surfaces::{SurfaceId, Surfaces};
 
 use crate::error::{Error, Result};
@@ -44,11 +44,16 @@ pub(crate) use resources::RenderResources;
 
 type ClipStack = Vec<(Rect, Option<Corners>, Matrix)>;
 
+#[derive(Clone, Copy)]
 #[repr(u8)]
 pub enum FrameType {
     None = 0,
     Partial = 1,
     Full = 2,
+    /// Viewport tiles are presented; interest-ring work may still be pending.
+    /// Frontend should keep requesting frames (like Partial) but may treat the
+    /// Target as freshly composited (like Full) for overlays.
+    ViewportReady = 3,
 }
 
 #[allow(dead_code)]
@@ -413,6 +418,53 @@ pub(crate) struct RenderState {
     /// a tile before its text glyph uploads complete (blank first/center tile).
     /// One explicit flush warms the submit path for the rest of the pass.
     pub tile_atlas_flushed: bool,
+    /// Whether we've touched DropShadows→Current once this tile when shadows
+    /// are skipped. A full skip made flush_and_submit very slow (Skia ops-task
+    /// ordering); doing it per shape was wasted GPU work.
+    pub drop_shadows_ops_warmed: bool,
+    /// Visible tiles were already presented this pass; interest-ring fill may
+    /// still be running. Final Full should not re-present.
+    pub viewport_presented: bool,
+    /// Temporary: log post-zoom timings to the console (`[ZOOM-PERF]`).
+    zoom_perf_active: bool,
+    zoom_perf_t0: i32,
+    zoom_perf_frame: u32,
+    /// Per tile-chunk walker breakdown (reset before each uncached pass).
+    zoom_perf_shape_ms: i32,
+    zoom_perf_text_ms: i32,
+    zoom_perf_shadow_ms: i32,
+    zoom_perf_blur_ms: i32,
+    zoom_perf_enter_ms: i32,
+    zoom_perf_shadow_warmup_ms: i32,
+    zoom_perf_nodes: u32,
+    zoom_perf_text_nodes: u32,
+    zoom_perf_shadow_nodes: u32,
+    zoom_perf_direct_n: u32,
+    zoom_perf_layered_n: u32,
+    zoom_perf_fills_ms: i32,
+    zoom_perf_strokes_ms: i32,
+    zoom_perf_blit_ms: i32,
+    /// Layered deny reason counters (first-match; only when zoom_perf_active).
+    zoom_perf_layered_type_n: u32,
+    zoom_perf_layered_shadow_n: u32,
+    zoom_perf_layered_blur_n: u32,
+    zoom_perf_layered_blend_n: u32,
+    zoom_perf_layered_nested_n: u32,
+    zoom_perf_layered_other_n: u32,
+    /// Multi-tile paint-once into Current, then crop to atlas slots.
+    paint_region: Option<PaintRegion>,
+    /// After soft (DPR≤1 fill-rate) settle, refill sharp tiles one-by-one at
+    /// full view DPR. Paint-once is disabled until this pass finishes.
+    sharp_tile_refill: bool,
+    /// Soft settle presented; begin sharp refill on the *next* continue so the
+    /// browser gets a frame to stay responsive before per-tile HiDPI work.
+    pending_sharp_promote: bool,
+}
+
+/// Active paint-once region (visible viewport tiles or interest ring).
+struct PaintRegion {
+    tiles: Vec<tiles::Tile>,
+    label: &'static str,
 }
 
 pub struct InteractiveDragCrop {
@@ -427,13 +479,18 @@ pub struct InteractiveDragCrop {
     pub image: skia::Image,
 }
 
-/// Chooses a window inside the full workspace-pixel crop `[0, out_w) × [0, out_h)` with each side
-/// at most `max_side_px` (**without scaling**): centered on the projection of
-/// `viewport_doc ∩ src_doc_bounds`, or on the full crop if that intersection is empty.
-/// `max_side_px` should match [`GpuState::max_texture_size`] (same budget as the atlas).
+/// Chooses a window inside the full workspace-pixel crop `[0, out_w) × [0, out_h)`
+/// with width/height at most `max_w_px` / `max_h_px` (**without scaling**): centered on
+/// the projection of `viewport_doc ∩ src_doc_bounds`, or on the full crop if that
+/// intersection is empty.
+///
+/// Caps should match the backbuffer (viewport) size so the common path can
+/// `snapshot_rect` from Backbuffer instead of allocating a max-texture scratch
+/// and snapshotting the document atlas.
 #[allow(clippy::too_many_arguments)]
 fn drag_crop_snapshot_window_px(
-    max_side_px: i32,
+    max_w_px: i32,
+    max_h_px: i32,
     out_w: i32,
     out_h: i32,
     viewport_doc: Rect,
@@ -444,12 +501,13 @@ fn drag_crop_snapshot_window_px(
     src_top_px: i32,
     src_doc_bounds: Rect,
 ) -> (i32, i32, i32, i32) {
-    let cap = max_side_px.max(1);
-    if out_w <= cap && out_h <= cap {
+    let cap_w = max_w_px.max(1);
+    let cap_h = max_h_px.max(1);
+    if out_w <= cap_w && out_h <= cap_h {
         return (0, 0, out_w, out_h);
     }
-    let win_w = out_w.min(cap);
-    let win_h = out_h.min(cap);
+    let win_w = out_w.min(cap_w);
+    let win_h = out_h.min(cap_h);
 
     let mut vis = viewport_doc;
     let has_vis = vis.intersect(src_doc_bounds);
@@ -551,7 +609,8 @@ impl RenderState {
         let surfaces = Surfaces::try_new(
             (width, height),
             sampling_options,
-            tiles::get_tile_dimensions(),
+            tiles::get_tile_dimensions(1.0),
+            RenderOptions::default().dpr_viewport_interest_area_threshold,
         )?;
 
         Self::assemble(width, height, surfaces)
@@ -596,7 +655,128 @@ impl RenderState {
             preserve_target_during_render: false,
             backbuffer_crop_cache: HashMap::default(),
             tile_atlas_flushed: false,
+            drop_shadows_ops_warmed: false,
+            viewport_presented: false,
+            zoom_perf_active: false,
+            zoom_perf_t0: 0,
+            zoom_perf_frame: 0,
+            zoom_perf_shape_ms: 0,
+            zoom_perf_text_ms: 0,
+            zoom_perf_shadow_ms: 0,
+            zoom_perf_blur_ms: 0,
+            zoom_perf_enter_ms: 0,
+            zoom_perf_shadow_warmup_ms: 0,
+            zoom_perf_nodes: 0,
+            zoom_perf_text_nodes: 0,
+            zoom_perf_shadow_nodes: 0,
+            zoom_perf_direct_n: 0,
+            zoom_perf_layered_n: 0,
+            zoom_perf_fills_ms: 0,
+            zoom_perf_strokes_ms: 0,
+            zoom_perf_blit_ms: 0,
+            zoom_perf_layered_type_n: 0,
+            zoom_perf_layered_shadow_n: 0,
+            zoom_perf_layered_blur_n: 0,
+            zoom_perf_layered_blend_n: 0,
+            zoom_perf_layered_nested_n: 0,
+            zoom_perf_layered_other_n: 0,
+            paint_region: None,
+            sharp_tile_refill: false,
+            pending_sharp_promote: false,
         })
+    }
+
+    /// Temporary zoom profiling: println with ms since zoom-end started.
+    #[inline]
+    pub fn zoom_perf_log(&self, msg: &str) {
+        if !self.zoom_perf_active {
+            return;
+        }
+        let dt = performance::get_time() - self.zoom_perf_t0;
+        println!("[ZOOM-PERF] +{dt}ms {msg}");
+    }
+
+    fn zoom_perf_reset_walker(&mut self) {
+        self.zoom_perf_shape_ms = 0;
+        self.zoom_perf_text_ms = 0;
+        self.zoom_perf_shadow_ms = 0;
+        self.zoom_perf_blur_ms = 0;
+        self.zoom_perf_enter_ms = 0;
+        self.zoom_perf_shadow_warmup_ms = 0;
+        self.zoom_perf_nodes = 0;
+        self.zoom_perf_text_nodes = 0;
+        self.zoom_perf_shadow_nodes = 0;
+        self.zoom_perf_direct_n = 0;
+        self.zoom_perf_layered_n = 0;
+        self.zoom_perf_fills_ms = 0;
+        self.zoom_perf_strokes_ms = 0;
+        self.zoom_perf_blit_ms = 0;
+        self.zoom_perf_layered_type_n = 0;
+        self.zoom_perf_layered_shadow_n = 0;
+        self.zoom_perf_layered_blur_n = 0;
+        self.zoom_perf_layered_blend_n = 0;
+        self.zoom_perf_layered_nested_n = 0;
+        self.zoom_perf_layered_other_n = 0;
+        self.surfaces.reset_paint_diag_counters();
+    }
+
+    fn zoom_perf_walker_summary(&self) -> String {
+        format!(
+            "nodes={} text_n={} shadow_n={} direct={} layered={} (type={} shadow={} blur={} blend={} nested={} other={}) shape={}ms text={}ms fills={}ms strokes={}ms blit={}ms shadow={}ms blur={}ms enter={}ms shadow_warm={}ms | {}",
+            self.zoom_perf_nodes,
+            self.zoom_perf_text_nodes,
+            self.zoom_perf_shadow_nodes,
+            self.zoom_perf_direct_n,
+            self.zoom_perf_layered_n,
+            self.zoom_perf_layered_type_n,
+            self.zoom_perf_layered_shadow_n,
+            self.zoom_perf_layered_blur_n,
+            self.zoom_perf_layered_blend_n,
+            self.zoom_perf_layered_nested_n,
+            self.zoom_perf_layered_other_n,
+            self.zoom_perf_shape_ms,
+            self.zoom_perf_text_ms,
+            self.zoom_perf_fills_ms,
+            self.zoom_perf_strokes_ms,
+            self.zoom_perf_blit_ms,
+            self.zoom_perf_shadow_ms,
+            self.zoom_perf_blur_ms,
+            self.zoom_perf_enter_ms,
+            self.zoom_perf_shadow_warmup_ms,
+            self.surfaces.paint_diag_summary()
+        )
+    }
+
+    pub fn zoom_perf_begin(&mut self, reason: &str) {
+        self.zoom_perf_active = true;
+        self.zoom_perf_t0 = performance::get_time();
+        self.zoom_perf_frame = 0;
+        self.surfaces.set_paint_diag(true);
+        println!(
+            "[ZOOM-PERF] BEGIN {reason} zoom={:.4} dpr={:.2} quality={:?} vbox=({:.1},{:.1},{:.1}x{:.1}) | {}",
+            self.viewbox.zoom,
+            self.options.dpr,
+            self.options.content_quality(),
+            self.viewbox.area.left,
+            self.viewbox.area.top,
+            self.viewbox.area.width(),
+            self.viewbox.area.height(),
+            self.surfaces.surfaces_size_summary()
+        );
+    }
+
+    pub fn zoom_perf_end(&mut self, reason: &str) {
+        if !self.zoom_perf_active {
+            return;
+        }
+        let dt = performance::get_time() - self.zoom_perf_t0;
+        println!(
+            "[ZOOM-PERF] END {reason} total={dt}ms frames={} {}",
+            self.zoom_perf_frame,
+            self.surfaces.paint_diag_summary()
+        );
+        self.surfaces.set_paint_diag(false);
+        self.zoom_perf_active = false;
     }
 
     /// Combines every visible layer blur currently active (ancestors + shape)
@@ -873,15 +1053,105 @@ impl RenderState {
         if self.options.set_dpr(dpr) {
             self.tile_viewbox
                 .set_interest(self.options.dpr_viewport_interest_area_threshold);
+            get_resources().fonts.set_scale_debug_font(dpr);
+            self.viewbox.set_dpr(dpr);
+            self.cached_viewbox.set_dpr(dpr);
+            self.surfaces.set_view_dpr(dpr)?;
+            self.surfaces
+                .set_raster_tile_size(self.options.raster_tile_size_px())?;
             self.resize(
                 self.viewbox.width().floor() as i32,
                 self.viewbox.height().floor() as i32,
             )?;
-            get_resources().fonts.set_scale_debug_font(dpr);
-            self.viewbox.set_dpr(dpr);
-            self.surfaces.set_dpr(dpr);
+            self.tiles.invalidate();
+            self.tile_viewbox.update(&self.viewbox);
+            // First paint at DPR>1 should be the soft (DPR≤1 fill-rate) pass.
+            self.enter_interactive_content_quality()?;
         }
         Ok(())
+    }
+
+    /// Drop to interactive (512 px) tile raster when view DPR > 1 so zoom
+    /// refill fill-rate matches DPR=1. No-op when already interactive or at DPR≈1.
+    pub fn enter_interactive_content_quality(&mut self) -> Result<()> {
+        if self.options.dpr <= 1.05 {
+            return Ok(());
+        }
+        if !self
+            .options
+            .set_content_quality(ContentQuality::Interactive)
+        {
+            return Ok(());
+        }
+        let t0 = performance::get_time();
+        self.surfaces
+            .set_raster_tile_size(self.options.raster_tile_size_px())?;
+        self.surfaces.invalidate_tile_cache();
+        self.sharp_tile_refill = false;
+        self.pending_sharp_promote = false;
+        self.paint_region = None;
+        self.zoom_perf_log(&format!(
+            "enter_interactive_content_quality {}ms tile_px={} | {}",
+            performance::get_time() - t0,
+            self.surfaces.tile_size_px(),
+            self.surfaces.surfaces_size_summary()
+        ));
+        Ok(())
+    }
+
+    /// Promote to full-DPR tile textures after soft settle. Returns `true` when
+    /// a progressive pass is required.
+    ///
+    /// Soft settle already did one paint-once of the viewport at DPR≤1 fill-rate.
+    /// This pass requeues **visible + interest** at the real view DPR and allows
+    /// paint-once again when the region fits Current.
+    pub fn try_begin_full_quality_pass(&mut self, _tree: ShapesPoolRef) -> Result<bool> {
+        if !self.options.needs_full_quality_upgrade() {
+            return Ok(false);
+        }
+        let t0 = performance::get_time();
+        self.options.set_content_quality(ContentQuality::Full);
+        let t_raster = performance::get_time();
+        self.surfaces
+            .set_raster_tile_size(self.options.raster_tile_size_px())?;
+        let raster_ms = performance::get_time() - t_raster;
+        let t_inv = performance::get_time();
+        self.surfaces.invalidate_tile_cache();
+        let inv_ms = performance::get_time() - t_inv;
+        let scale = self.get_raster_scale();
+        let surface_ids = SurfaceId::Strokes as u32
+            | SurfaceId::Fills as u32
+            | SurfaceId::InnerShadows as u32
+            | SurfaceId::TextDropShadows as u32;
+        self.surfaces.apply_mut(surface_ids, |s| {
+            s.canvas().scale((scale, scale));
+        });
+        self.tile_viewbox.update(&self.viewbox);
+        let t_pend = performance::get_time();
+        // Visible + interest at full DPR (soft settle was visible-only).
+        self.pending_tiles
+            .update(&self.tile_viewbox, &self.surfaces, false);
+        let pend_ms = performance::get_time() - t_pend;
+        self.current_tile = None;
+        self.pending_nodes.clear();
+        self.paint_region = None;
+        self.cache_cleared_this_render = false;
+        self.preserve_target_during_render = true;
+        self.viewport_presented = false;
+        // Allow paint-once of the pending set when it fits; otherwise per-tile.
+        self.sharp_tile_refill = false;
+        self.pending_sharp_promote = false;
+        self.zoom_perf_log(&format!(
+            "try_begin_full_quality_pass total={}ms raster={}ms invalidate={}ms pending={}ms pending_n={} scale={:.3} | {}",
+            performance::get_time() - t0,
+            raster_ms,
+            inv_ms,
+            pend_ms,
+            self.pending_tiles.list.len(),
+            scale,
+            self.surfaces.surfaces_size_summary()
+        ));
+        Ok(true)
     }
 
     pub fn set_antialias_threshold(&mut self, value: f32) {
@@ -897,6 +1167,13 @@ impl RenderState {
             // affect pending_tiles generation.
             self.tile_viewbox
                 .set_interest(self.options.dpr_viewport_interest_area_threshold);
+            let dpr_width = (self.viewbox.width() * self.options.dpr).floor() as i32;
+            let dpr_height = (self.viewbox.height() * self.options.dpr).floor() as i32;
+            let _ = self.surfaces.resize_paint_surfaces(
+                dpr_width,
+                dpr_height,
+                self.options.dpr_viewport_interest_area_threshold,
+            );
         }
     }
 
@@ -923,7 +1200,11 @@ impl RenderState {
     pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
         let dpr_width = (width as f32 * self.options.dpr).floor() as i32;
         let dpr_height = (height as f32 * self.options.dpr).floor() as i32;
-        self.surfaces.resize(dpr_width, dpr_height)?;
+        self.surfaces.resize(
+            dpr_width,
+            dpr_height,
+            self.options.dpr_viewport_interest_area_threshold,
+        )?;
         self.viewbox.set_wh(width as f32, height as f32);
         self.tile_viewbox.update(&self.viewbox);
 
@@ -942,8 +1223,19 @@ impl RenderState {
     /// on top of Target, then present. Backbuffer is left clean so it can be reused
     /// as-is across interactive-transform frames without stale overlay pixels.
     pub fn present_frame(&mut self, tree: ShapesPoolRef) {
+        let t0 = performance::get_time();
         self.compose_frame(tree);
+        let t_compose = performance::get_time();
         self.surfaces.flush_and_submit(SurfaceId::Target);
+        if self.zoom_perf_active {
+            self.zoom_perf_log(&format!(
+                "present_frame compose={}ms flush_submit={}ms total={}ms | {}",
+                t_compose - t0,
+                performance::get_time() - t_compose,
+                performance::get_time() - t0,
+                self.surfaces.surfaces_size_summary()
+            ));
+        }
     }
 
     /// Compose the frame on Target — the already-rendered Backbuffer plus the
@@ -1078,16 +1370,10 @@ impl RenderState {
             return Ok(());
         }
 
-        let fast_mode = self.options.is_fast_mode();
-        // Decide *now* (at the first real cache blit) whether we need to clear Cache.
-        // This avoids clearing Cache on renders that don't actually paint tiles (e.g. hover/UI),
-        // while still preventing stale pixels from surviving across full-quality renders.
-        if !fast_mode && !self.cache_cleared_this_render {
-            self.surfaces.clear_cache(self.background_color);
-            self.cache_cleared_this_render = true;
-        }
-        // In fast mode the viewport is moving (pan/zoom) so Cache surface
-        // positions would be wrong — only save to the tile HashMap.
+        // Track that this render painted tiles (drives cached_viewbox). The
+        // Cache surface itself is unused by `render_from_cache` (DocAtlas +
+        // tile atlas), so skip clearing/filling it here.
+        self.cache_cleared_this_render = true;
         let tile_rect = self.get_current_aligned_tile_bounds()?;
 
         let current_tile = *self
@@ -1099,11 +1385,14 @@ impl RenderState {
             crate::get_gpu_state().context.flush_and_submit();
         }
 
+        // Always skip the Cache surface blit: pan/zoom preview reads DocAtlas
+        // and tile-atlas textures, not Cache. Avoids a full-tile GPU copy per
+        // completed tile during progressive renders.
         self.surfaces.draw_current_tile_into_tile_atlas(
             &self.tile_viewbox,
             &current_tile,
             &tile_rect,
-            fast_mode,
+            true,
             self.render_area,
         );
 
@@ -1113,6 +1402,11 @@ impl RenderState {
     /// This function draws the "surface stack" into the specified "target" surface.
     pub fn draw_shape_surface_stack_into(&mut self, shape: Option<&Shape>, target: SurfaceId) {
         performance::begin_measure!("apply_drawing_to_render_canvas");
+        let t_blit = if self.zoom_perf_active {
+            performance::get_time()
+        } else {
+            0
+        };
 
         let paint = skia::Paint::default();
 
@@ -1169,6 +1463,10 @@ impl RenderState {
             // Clear dirty flags for surfaces we just cleared
             self.surfaces.clear_dirty(dirty_surfaces_to_clear);
         }
+
+        if self.zoom_perf_active {
+            self.zoom_perf_blit_ms += performance::get_time() - t_blit;
+        }
     }
 
     pub fn clear_focus_mode(&mut self) {
@@ -1224,11 +1522,16 @@ impl RenderState {
     }
 
     fn get_inherited_drop_shadows(&self) -> Option<Vec<skia_safe::Paint>> {
+        let scale = self.get_scale();
         let drop_shadows: Vec<&Shadow> = self
             .nested_shadows
             .iter()
             .flat_map(|shadows| shadows.iter())
-            .filter(|shadow| !shadow.hidden() && shadow.style() == crate::shapes::ShadowStyle::Drop)
+            .filter(|shadow| {
+                !shadow.hidden()
+                    && shadow.style() == crate::shapes::ShadowStyle::Drop
+                    && shadow.is_perceptible_at_scale(scale)
+            })
             .collect();
 
         if drop_shadows.is_empty() {
@@ -1246,6 +1549,57 @@ impl RenderState {
                 })
                 .collect(),
         )
+    }
+
+    /// Apply frame clip stack in document space on the given surface bitmask.
+    /// Caller must already have those surfaces in doc transform (Fills-style
+    /// scale + tile translation, or Current after the same). Hard (non-AA)
+    /// clips avoid alpha seams on semi-transparent overflow.
+    fn apply_clip_stack_to_surfaces(
+        &mut self,
+        clips: &ClipStack,
+        surface_ids: u32,
+        scale: f32,
+        debug_fill_surface: Option<SurfaceId>,
+    ) {
+        for (mut bounds, corners, transform) in clips.iter() {
+            self.surfaces.apply_mut(surface_ids, |s| {
+                s.canvas().concat(transform);
+            });
+
+            // Outset clip by ~0.5 to include edge pixels that
+            // aliased clip misclassifies as outside (causing artifacts).
+            let outset = 0.5 / scale;
+            bounds.outset((outset, outset));
+
+            if let Some(corners) = corners {
+                let rrect = RRect::new_rect_radii(bounds, corners);
+                self.surfaces.apply_mut(surface_ids, |s| {
+                    s.canvas().clip_rrect(rrect, skia::ClipOp::Intersect, false);
+                });
+            } else {
+                self.surfaces.apply_mut(surface_ids, |s| {
+                    s.canvas().clip_rect(bounds, skia::ClipOp::Intersect, false);
+                });
+            }
+
+            if self.options.is_debug_visible() {
+                if let Some(fills_surface_id) = debug_fill_surface {
+                    let mut paint = skia::Paint::default();
+                    paint.set_style(skia::PaintStyle::Stroke);
+                    paint.set_color(skia::Color::from_argb(255, 255, 0, 0));
+                    paint.set_stroke_width(4.);
+                    self.surfaces
+                        .canvas(fills_surface_id)
+                        .draw_rect(bounds, &paint);
+                }
+            }
+
+            self.surfaces.apply_mut(surface_ids, |s| {
+                s.canvas()
+                    .concat(&transform.invert().unwrap_or(Matrix::default()));
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1271,17 +1625,8 @@ impl RenderState {
             | innershadows_surface_id as u32
             | text_drop_shadows_surface_id as u32;
 
-        // Only save canvas state if we have clipping or transforms
-        // For simple shapes without clipping, skip expensive save/restore
-        let needs_save =
-            clip_bounds.is_some() || offset.is_some() || !shape.transform.is_identity();
-
-        if needs_save {
-            self.surfaces.apply_mut(surface_ids, |s| {
-                s.canvas().save();
-            });
-        }
         let fast_mode = self.options.is_fast_mode();
+        let skip_drop_shadows = self.should_skip_drop_shadows();
         // Skip anti-aliasing entirely during fast_mode (interactive
         // gestures + pan/zoom). AA edge sampling is per-pixel and adds
         // up across many shapes; reverts to full quality on commit.
@@ -1297,51 +1642,121 @@ impl RenderState {
             && self.nested_blurs.iter().flatten().any(|blur| {
                 !blur.hidden && blur.blur_type == BlurType::LayerBlur && blur.value > 0.0
             });
-        let can_render_directly = apply_to_current_surface
-            && clip_bounds.is_none()
-            && offset.is_none()
-            && parent_shadows.is_none()
-            && !shape.needs_layer()
+
+        // Empty non-masked groups paint nothing here (children are separate walker
+        // nodes). Skip the layered Fills/Strokes path entirely.
+        if matches!(shape.shape_type, Type::Group(g) if !g.masked)
+            && shape.fills.is_empty()
+            && !shape.has_visible_strokes()
+            && shape.shadows.is_empty()
             && shape.blur.is_none()
             && shape.background_blur.is_none()
             && !has_inherited_blur
-            && shape.shadows.is_empty()
-            && shape.transform.is_identity()
-            && matches!(
-                shape.shape_type,
-                Type::Rect(_) | Type::Circle | Type::Path(_) | Type::Bool(_)
-            )
-            && !(shape.fills.is_empty() && has_nested_fills)
-            && !shape
-                .svg_attrs
-                .as_ref()
-                .is_some_and(|attrs| attrs.fill_none)
+            && parent_shadows.is_none()
+        {
+            return Ok(());
+        }
+
+        // Only perceptible shadows need the layered Fills/Strokes path. Use the
+        // same footprint LOD as when painting drop and inner shadows.
+        let view_scale = self.get_scale();
+        let paint_scale = self.get_paint_scale();
+        let shadows_need_layered = !skip_drop_shadows
+            && (shape
+                .drop_shadows_visible()
+                .any(|s| s.is_perceptible_at_scale_for(view_scale, shape.is_recursive()))
+                || shape
+                    .inner_shadows_visible()
+                    .any(|s| s.is_perceptible_at_scale_for(view_scale, shape.is_recursive())));
+
+        // Clip is allowed: we apply the same stack on Current after scale+translate.
+        // Opacity < 1 with SrcOver is OK: render_shape_enter already opened a
+        // save_layer on Current; painting fills/strokes into that layer matches
+        // the layered path without Fills/Strokes blits.
+        // Non-SrcOver blend, frame clip blur, and masked groups stay layered.
+        // Stroke-only (fills_none) can go direct: empty fills are a no-op and
+        // strokes paint into Current.
+        let type_ok = matches!(
+            shape.shape_type,
+            Type::Rect(_) | Type::Circle | Type::Path(_) | Type::Bool(_) | Type::Frame(_)
+        );
+        let needs_nested_fills = shape.fills.is_empty() && has_nested_fills;
+        let can_render_directly = apply_to_current_surface
+            && offset.is_none()
+            && parent_shadows.is_none()
+            && shape.blend_mode().0 == skia::BlendMode::SrcOver
+            && !shape.has_frame_clip_layer_blur()
+            && !matches!(shape.shape_type, Type::Group(g) if g.masked)
+            && shape.blur.is_none()
+            && shape.background_blur.is_none()
+            && !has_inherited_blur
+            && !shadows_need_layered
+            && type_ok
+            && !needs_nested_fills
             && target_surface != SurfaceId::Export;
 
         if can_render_directly {
-            let scale = self.get_scale();
             let translation = self
                 .surfaces
-                .get_render_context_translation(self.render_area, scale);
+                .get_render_context_translation(self.render_area, paint_scale);
 
             self.surfaces.apply_mut(target_surface as u32, |s| {
                 let canvas = s.canvas();
                 canvas.save();
-                canvas.scale((scale, scale));
+                canvas.scale((paint_scale, paint_scale));
                 canvas.translate(translation);
             });
 
+            if let Some(clips) = clip_bounds.as_ref() {
+                self.apply_clip_stack_to_surfaces(clips, target_surface as u32, paint_scale, None);
+            }
+
+            if !shape.transform.is_identity() {
+                let center = shape.center();
+                let mut matrix = shape.transform;
+                matrix.post_translate(center);
+                matrix.pre_translate(-center);
+                self.surfaces.apply_mut(target_surface as u32, |s| {
+                    s.canvas().concat(&matrix);
+                });
+            }
+
+            let zoom_perf = self.zoom_perf_active;
+            let t_fills = if zoom_perf {
+                performance::get_time()
+            } else {
+                0
+            };
             fills::render(self, shape, &shape.fills, antialias, target_surface, None)?;
-            // Pass strokes in natural order; stroke merging handles top-most ordering internally.
-            let visible_strokes: Vec<&Stroke> = shape.visible_strokes().collect();
-            strokes::render(
-                self,
-                shape,
-                &visible_strokes,
-                Some(target_surface),
-                antialias,
-                outset,
-            )?;
+            if zoom_perf {
+                self.zoom_perf_fills_ms += performance::get_time() - t_fills;
+            }
+
+            // Clipped frames draw strokes in render_shape_exit over children.
+            let skip_strokes = matches!(shape.shape_type, Type::Frame(_)) && shape.clip_content;
+            if !skip_strokes {
+                // Pass strokes in natural order; stroke merging handles top-most ordering internally.
+                let visible_strokes: Vec<&Stroke> = shape.visible_strokes().collect();
+                let t_strokes = if zoom_perf {
+                    performance::get_time()
+                } else {
+                    0
+                };
+                strokes::render(
+                    self,
+                    shape,
+                    &visible_strokes,
+                    Some(target_surface),
+                    antialias,
+                    outset,
+                )?;
+                if zoom_perf {
+                    self.zoom_perf_strokes_ms += performance::get_time() - t_strokes;
+                }
+            }
+            if zoom_perf {
+                self.zoom_perf_direct_n += 1;
+            }
 
             self.surfaces.apply_mut(target_surface as u32, |s| {
                 s.canvas().restore();
@@ -1352,62 +1767,51 @@ impl RenderState {
                 debug::render_debug_shape(self, Some(shape_selrect_bounds), None);
             }
 
-            if needs_save {
-                self.surfaces.apply_mut(surface_ids, |s| {
-                    s.canvas().restore();
-                });
-            }
             return Ok(());
+        }
+
+        if self.zoom_perf_active {
+            self.zoom_perf_layered_n += 1;
+            // Count the first matching deny reason.
+            if !type_ok {
+                self.zoom_perf_layered_type_n += 1;
+            } else if shadows_need_layered {
+                self.zoom_perf_layered_shadow_n += 1;
+            } else if shape.blur.is_some()
+                || shape.background_blur.is_some()
+                || has_inherited_blur
+                || shape.has_frame_clip_layer_blur()
+            {
+                self.zoom_perf_layered_blur_n += 1;
+            } else if shape.blend_mode().0 != skia::BlendMode::SrcOver {
+                self.zoom_perf_layered_blend_n += 1;
+            } else if needs_nested_fills {
+                self.zoom_perf_layered_nested_n += 1;
+            } else {
+                self.zoom_perf_layered_other_n += 1;
+            }
+        }
+
+        // Only save canvas state if we have clipping or transforms
+        // For simple shapes without clipping, skip expensive save/restore
+        let needs_save =
+            clip_bounds.is_some() || offset.is_some() || !shape.transform.is_identity();
+
+        if needs_save {
+            self.surfaces.apply_mut(surface_ids, |s| {
+                s.canvas().save();
+            });
         }
 
         // set clipping
         if let Some(clips) = clip_bounds.as_ref() {
             let scale = self.get_scale();
-            for (mut bounds, corners, transform) in clips.iter() {
-                self.surfaces.apply_mut(surface_ids, |s| {
-                    s.canvas().concat(transform);
-                });
-
-                // Outset clip by ~0.5 to include edge pixels that
-                // aliased clip misclassifies as outside (causing artifacts).
-                let outset = 0.5 / scale;
-                bounds.outset((outset, outset));
-
-                // Hard clip edge (antialias = false) to avoid alpha seam when clipping
-                // semi-transparent content larger than the frame.
-                if let Some(corners) = corners {
-                    let rrect = RRect::new_rect_radii(bounds, corners);
-                    self.surfaces.apply_mut(surface_ids, |s| {
-                        s.canvas().clip_rrect(rrect, skia::ClipOp::Intersect, false);
-                    });
-                } else {
-                    self.surfaces.apply_mut(surface_ids, |s| {
-                        s.canvas().clip_rect(bounds, skia::ClipOp::Intersect, false);
-                    });
-                }
-
-                // This renders a red line around clipped
-                // shapes (frames).
-                if self.options.is_debug_visible() {
-                    let mut paint = skia::Paint::default();
-                    paint.set_style(skia::PaintStyle::Stroke);
-                    paint.set_color(skia::Color::from_argb(255, 255, 0, 0));
-                    paint.set_stroke_width(4.);
-                    self.surfaces
-                        .canvas(fills_surface_id)
-                        .draw_rect(bounds, &paint);
-                }
-
-                // Uncomment to debug the render_position_data
-                // if let Type::Text(text_content) = &shape.shape_type {
-                //     text::render_position_data(self, fills_surface_id, &shape, text_content);
-                // }
-
-                self.surfaces.apply_mut(surface_ids, |s| {
-                    s.canvas()
-                        .concat(&transform.invert().unwrap_or(Matrix::default()));
-                });
-            }
+            self.apply_clip_stack_to_surfaces(
+                clips,
+                surface_ids,
+                scale,
+                Some(fills_surface_id),
+            );
         }
 
         // We don't want to change the value in the global state
@@ -1605,10 +2009,25 @@ impl RenderState {
                         );
                     }
                 } else {
-                    let mut drop_shadows = shape.drop_shadow_paints();
+                    let shape_scale = self.get_scale();
+                    let mut drop_shadows = if skip_drop_shadows {
+                        Vec::new()
+                    } else {
+                        shape
+                            .drop_shadows_visible()
+                            .filter(|s| s.is_perceptible_at_scale(shape_scale))
+                            .map(|shadow| {
+                                let mut paint = skia_safe::Paint::default();
+                                paint.set_image_filter(shadow.get_drop_shadow_filter());
+                                paint
+                            })
+                            .collect()
+                    };
 
-                    if let Some(inherited_shadows) = self.get_inherited_drop_shadows() {
-                        drop_shadows.extend(inherited_shadows);
+                    if !skip_drop_shadows {
+                        if let Some(inherited_shadows) = self.get_inherited_drop_shadows() {
+                            drop_shadows.extend(inherited_shadows);
+                        }
                     }
 
                     let inner_shadows = shape.inner_shadow_paints();
@@ -1632,32 +2051,34 @@ impl RenderState {
                         .unzip();
 
                     if let Some(parent_shadows) = parent_shadows {
-                        if !shape.has_visible_strokes() {
-                            for shadow in parent_shadows {
-                                text::render(
-                                    Some(self),
-                                    None,
+                        if !skip_drop_shadows {
+                            if !shape.has_visible_strokes() {
+                                for shadow in parent_shadows {
+                                    text::render(
+                                        Some(self),
+                                        None,
+                                        &shape,
+                                        &mut paragraphs_with_shadows,
+                                        text_drop_shadows_surface_id.into(),
+                                        Some(&shadow),
+                                        blur_filter.as_ref(),
+                                        None,
+                                        None,
+                                    )?;
+                                }
+                            } else {
+                                shadows::render_text_shadows(
+                                    self,
                                     &shape,
                                     &mut paragraphs_with_shadows,
+                                    &mut stroke_paragraphs_with_shadows_list,
                                     text_drop_shadows_surface_id.into(),
-                                    Some(&shadow),
-                                    blur_filter.as_ref(),
-                                    None,
-                                    None,
+                                    &parent_shadows,
+                                    &blur_filter,
+                                    &stroke_kinds,
+                                    text_content,
                                 )?;
                             }
-                        } else {
-                            shadows::render_text_shadows(
-                                self,
-                                &shape,
-                                &mut paragraphs_with_shadows,
-                                &mut stroke_paragraphs_with_shadows_list,
-                                text_drop_shadows_surface_id.into(),
-                                &parent_shadows,
-                                &blur_filter,
-                                &stroke_kinds,
-                                text_content,
-                            )?;
                         }
                     } else {
                         // 1. Text drop shadows
@@ -1820,7 +2241,13 @@ impl RenderState {
                 }
 
                 let shape = &shape;
+                let zoom_perf = self.zoom_perf_active;
 
+                let t_fills = if zoom_perf {
+                    performance::get_time()
+                } else {
+                    0
+                };
                 if shape.fills.is_empty()
                     && !matches!(shape.shape_type, Type::Group(_))
                     && !matches!(shape.shape_type, Type::Frame(_))
@@ -1850,6 +2277,9 @@ impl RenderState {
                         outset,
                     )?;
                 }
+                if zoom_perf {
+                    self.zoom_perf_fills_ms += performance::get_time() - t_fills;
+                }
 
                 // Skip stroke rendering for clipped frames - they are drawn in render_shape_exit
                 // over the children. Drawing twice would cause incorrect opacity blending.
@@ -1857,6 +2287,11 @@ impl RenderState {
                 if !skip_strokes {
                     // Pass strokes in natural order; stroke merging handles top-most ordering internally.
                     let visible_strokes: Vec<&Stroke> = shape.visible_strokes().collect();
+                    let t_strokes = if zoom_perf {
+                        performance::get_time()
+                    } else {
+                        0
+                    };
                     strokes::render(
                         self,
                         shape,
@@ -1865,6 +2300,9 @@ impl RenderState {
                         antialias,
                         outset,
                     )?;
+                    if zoom_perf {
+                        self.zoom_perf_strokes_ms += performance::get_time() - t_strokes;
+                    }
                     if !skip_effects {
                         for stroke in &visible_strokes {
                             shadows::render_stroke_inner_shadows(
@@ -1915,18 +2353,20 @@ impl RenderState {
 
     pub fn update_render_context(&mut self, tile: tiles::Tile) {
         self.current_tile = Some(tile);
-        let scale = self.get_scale();
-        self.render_area = tiles::get_tile_rect(tile, scale);
+        let view_scale = self.get_scale();
+        let raster_scale = self.get_raster_scale();
+        self.render_area = tiles::get_tile_rect(tile, view_scale, self.viewbox.dpr);
         let margins = self.surfaces.margins();
-        let margin_w = margins.width as f32 / scale;
-        let margin_h = margins.height as f32 / scale;
+        let margin_w = margins.width as f32 / raster_scale;
+        let margin_h = margins.height as f32 / raster_scale;
         self.render_area_with_margins = skia::Rect::from_ltrb(
             self.render_area.left - margin_w,
             self.render_area.top - margin_h,
             self.render_area.right + margin_w,
             self.render_area.bottom + margin_h,
         );
-        self.surfaces.update_render_context(self.render_area, scale);
+        self.surfaces
+            .update_render_context(self.render_area, raster_scale);
     }
 
     fn rebuild_backbuffer_crop_cache(&mut self, tree: ShapesPoolRef) {
@@ -2005,19 +2445,22 @@ impl RenderState {
             })
             .collect();
 
+        if non_overlapping.is_empty() {
+            return;
+        }
+
         let vb_left = self.viewbox.area.left;
         let vb_top = self.viewbox.area.top;
         let (bb_w, bb_h) = self.surfaces.surface_size(SurfaceId::Backbuffer);
-        let max_snap_px = get_gpu_state().max_texture_size();
+        let max_tex = get_gpu_state().max_texture_size();
+        // Prefer viewport-sized crops so we can snapshot from Backbuffer (cheap)
+        // instead of allocating up to max_texture scratch + doc-atlas snapshot.
+        let max_w_px = bb_w.min(max_tex).max(1);
+        let max_h_px = bb_h.min(max_tex).max(1);
 
-        // Snapshot the atlas once for the whole pass so that all shapes sharing
-        // the tile/atlas fallback path reuse the same GPU image rather than each
-        // triggering a separate `image_snapshot` flush.
-        let atlas_snap = self.surfaces.atlas.snapshot_for_drag_crop();
-
-        // Scratch surface reused across all shapes that need the tile/atlas
-        // fallback — avoids one WebGL texture allocation per shape.
-        // Created lazily on first use and grown if a later shape needs more space.
+        // Lazily snapshot the doc atlas only if a shape falls outside the
+        // backbuffer and needs the tile/atlas fallback path.
+        let mut atlas_snap: Option<(skia::Image, f32, skia::Point)> = None;
         let mut scratch_surface: Option<skia::Surface> = None;
 
         for (id, doc_bounds, selrect) in non_overlapping {
@@ -2040,7 +2483,8 @@ impl RenderState {
             let full_w = src_irect.width();
             let full_h = src_irect.height();
             let (win_ox, win_oy, win_w, win_h) = drag_crop_snapshot_window_px(
-                max_snap_px,
+                max_w_px,
+                max_h_px,
                 full_w,
                 full_h,
                 viewport,
@@ -2080,6 +2524,9 @@ impl RenderState {
             let image = if let Some(img) = backbuffer_snap {
                 img
             } else {
+                if atlas_snap.is_none() {
+                    atlas_snap = self.surfaces.atlas.snapshot_for_drag_crop();
+                }
                 // Ensure the scratch surface is large enough for this window.
                 // Grow (reallocate) only when necessary so that the common case
                 // of similarly-sized shapes pays zero extra allocation cost.
@@ -2131,11 +2578,20 @@ impl RenderState {
     pub fn render_from_cache(&mut self, shapes: ShapesPoolRef) {
         let _start = performance::begin_timed_log!("render_from_cache");
         performance::begin_measure!("render_from_cache");
-        self.surfaces.draw_combined_atlas_to_backbuffer(
-            &self.viewbox,
-            &self.tile_viewbox,
-            self.background_color,
-        );
+        if self.zoom_changed() {
+            // DocAtlas is document-space and scales with the view. Tile sprites
+            // are keyed to the previous world-tile grid — overlaying them is what
+            // caused wrong-scale streaks. Drop sprites and preview DocAtlas only.
+            self.surfaces.clear_tile_sprites();
+            self.surfaces
+                .draw_atlas_to_backbuffer(self.viewbox, self.background_color);
+        } else {
+            self.surfaces.draw_combined_atlas_to_backbuffer(
+                &self.viewbox,
+                &self.tile_viewbox,
+                self.background_color,
+            );
+        }
         self.present_frame(shapes);
 
         performance::end_measure!("render_from_cache");
@@ -2190,6 +2646,8 @@ impl RenderState {
 
         // reorder by distance to the center.
         self.current_tile = None;
+        self.viewport_presented = false;
+        self.paint_region = None;
     }
 
     pub fn start_render_loop(
@@ -2200,9 +2658,10 @@ impl RenderState {
         sync_render: bool,
     ) -> Result<FrameType> {
         self.clear(tree);
+        let timestamp = self.render_budget_start(timestamp);
 
         let _start = performance::begin_timed_log!("start_render_loop");
-        let scale = self.get_scale();
+        let scale = self.get_raster_scale();
 
         self.tile_viewbox.update(&self.viewbox);
         self.focus_mode.reset();
@@ -2210,18 +2669,37 @@ impl RenderState {
         performance::begin_measure!("render");
         performance::begin_measure!("start_render_loop");
 
+        let zoom_perf = self.zoom_perf_active;
+        if zoom_perf {
+            self.zoom_perf_log("start_render_loop begin");
+        }
+
         // Compute and set document-space bounds (1 unit == 1 doc px @ 100% zoom)
         // to clamp atlas updates. This prevents zoom-out tiles from forcing atlas
         // growth far beyond real content.
+        let t_bounds = performance::get_time();
         let doc_bounds = self.compute_document_bounds(base_object, tree);
         self.surfaces.atlas.set_doc_bounds(doc_bounds);
+        if zoom_perf {
+            self.zoom_perf_log(&format!(
+                "compute_document_bounds {}ms",
+                performance::get_time() - t_bounds
+            ));
+        }
 
         self.cache_cleared_this_render = false;
         let preserve_target = self.preserve_target_during_render;
         self.preserve_target_during_render = false;
 
         if preserve_target && self.options.is_fast_mode() {
+            let t_idx = performance::get_time();
             self.rebuild_tile_index(tree);
+            if zoom_perf {
+                self.zoom_perf_log(&format!(
+                    "start_render_loop.rebuild_tile_index {}ms",
+                    performance::get_time() - t_idx
+                ));
+            }
         }
 
         if self.options.is_interactive_transform() {
@@ -2276,9 +2754,21 @@ impl RenderState {
         let _tile_start = performance::begin_timed_log!("tile_cache_update");
 
         performance::begin_measure!("tile_cache");
-        let only_visible = self.options.is_interactive_transform();
+        let t_pending = performance::get_time();
+        let only_visible = self.options.is_interactive_transform()
+            || self.options.content_quality() == ContentQuality::Interactive;
         self.pending_tiles
             .update(&self.tile_viewbox, &self.surfaces, only_visible);
+        if zoom_perf {
+            self.zoom_perf_log(&format!(
+                "pending_tiles.update {}ms pending={} visible_uncached={} deferred_interest~={}",
+                performance::get_time() - t_pending,
+                self.pending_tiles.list.len(),
+                self.pending_tiles.visible_uncached.len(),
+                self.pending_tiles.interest_uncached.len()
+                    + self.pending_tiles.interest_cached.len()
+            ));
+        }
         performance::end_measure!("tile_cache");
 
         performance::end_timed_log!("tile_cache_update", _tile_start);
@@ -2290,11 +2780,19 @@ impl RenderState {
         if sync_render {
             frame_type = self.render_shape_tree_sync(base_object, tree, timestamp)?;
         } else {
-            // Keep progressive yielding, except for a localized shape edit on a
-            // stable viewbox (e.g. recoloring) which renders in one frame.
-            let allow_stop =
-                !preserve_target || self.zoom_changed() || self.options.is_interactive_transform();
+            // Always allow progressive yielding. `preserve_target` keeps the last
+            // frame visible while tiles fill in. Gating allow_stop on preserve_target
+            // forced a synchronous interest-area pass after pan and blocked HiDPI.
+            let allow_stop = true;
+            let t_cont = performance::get_time();
             frame_type = self.continue_render_loop(base_object, tree, timestamp, allow_stop)?;
+            if zoom_perf {
+                self.zoom_perf_log(&format!(
+                    "start_render_loop.first_continue {}ms -> {:?}",
+                    performance::get_time() - t_cont,
+                    frame_type as u8
+                ));
+            }
 
             // This is an option to debug frames.
             if self.options.capture_frames > 0 {
@@ -2357,18 +2855,102 @@ impl RenderState {
         allow_stop: bool,
     ) -> Result<FrameType> {
         performance::begin_measure!("continue_render_loop");
+        // Zoom gesture: `render_from_cache` owns presentation via DocAtlas.
+        // Skip so an in-flight settle cannot overlay old-grid tile sprites.
+        if self.options.is_fast_mode() && self.zoom_changed() {
+            performance::end_measure!("continue_render_loop");
+            return Ok(FrameType::Partial);
+        }
+        let timestamp = self.render_budget_start(timestamp);
+
+        // Soft already on screen: promote on a fresh rAF so atlas teardown /
+        // Full-quality setup does not share the soft present frame.
+        if self.pending_sharp_promote {
+            self.pending_sharp_promote = false;
+            self.try_begin_full_quality_pass(tree)?;
+            if self.zoom_perf_active {
+                self.zoom_perf_log("soft→sharp promote (deferred frame)");
+            }
+            performance::end_measure!("continue_render_loop");
+            return Ok(FrameType::Partial);
+        }
+
+        if self.zoom_perf_active {
+            self.zoom_perf_frame += 1;
+        }
+        let t0 = performance::get_time();
+        let pending_before = self.pending_tiles.list.len();
+        if self.zoom_perf_active {
+            self.zoom_perf_log(&format!(
+                "frame#{} continue enter pending={} sharp={} promote_pending={} quality={:?} budget={}ms | {}",
+                self.zoom_perf_frame,
+                pending_before,
+                self.sharp_tile_refill,
+                self.pending_sharp_promote,
+                self.options.content_quality(),
+                self.render_time_budget_ms(),
+                self.surfaces.surfaces_size_summary()
+            ));
+        }
+
         let frame_type =
             self.render_shape_tree_partial(base_object, tree, timestamp, allow_stop)?;
 
+        let t_tree = performance::get_time();
+        if self.zoom_perf_active {
+            self.zoom_perf_log(&format!(
+                "frame#{} render_shape_tree {}ms pending {}->{} type={}",
+                self.zoom_perf_frame,
+                t_tree - t0,
+                pending_before,
+                self.pending_tiles.list.len(),
+                frame_type as u8
+            ));
+        }
+
         // `draw_atlas` needs a snapshot of the tile atlas. Partial frames are not
-        // presented (only flushed), so defer composition to the final frame and
-        // avoid re-snapshotting up to 4096² on every rAF during async tile work.
-        if !self.options.is_interactive_transform() && matches!(frame_type, FrameType::Full) {
+        // presented (only flushed), so defer composition until the viewport is
+        // ready and avoid re-snapshotting up to 4096² on every rAF during async
+        // tile work.
+        let should_compose = !self.options.is_interactive_transform()
+            && matches!(frame_type, FrameType::Full | FrameType::ViewportReady)
+            && !self.viewport_presented;
+
+        if should_compose {
+            let t_c = performance::get_time();
             self.surfaces.draw_tile_atlas_to_backbuffer(
                 &self.viewbox,
                 &self.tile_viewbox,
                 self.background_color,
             );
+            if self.zoom_perf_active {
+                self.zoom_perf_log(&format!(
+                    "frame#{} draw_tile_atlas_to_backbuffer {}ms",
+                    self.zoom_perf_frame,
+                    performance::get_time() - t_c
+                ));
+            }
+        }
+
+        // Soft settle (Interactive, viewport, DPR≤1 fill-rate): present now so
+        // the UI sees content, then defer Full+interest at real DPR to the next
+        // continue (browser gets a frame between passes).
+        if !self.options.is_interactive_transform()
+            && matches!(frame_type, FrameType::Full | FrameType::ViewportReady)
+            && self.options.needs_full_quality_upgrade()
+        {
+            self.present_frame(tree);
+            self.viewport_presented = true;
+            wapi::notify_tiles_render_complete!();
+            let _ = self.restore_paint_surfaces_to_viewport();
+            self.pending_sharp_promote = true;
+            if self.zoom_perf_active {
+                self.zoom_perf_log(
+                    "soft settle complete — sharp promote deferred (visible@DPR≤1 → Full+interest)",
+                );
+            }
+            performance::end_measure!("continue_render_loop");
+            return Ok(FrameType::Partial);
         }
 
         match frame_type {
@@ -2376,21 +2958,72 @@ impl RenderState {
                 panic!("FrameType::None");
             }
             FrameType::Partial => {
-                // Partial frame: just flush GPU work. The display shows the last
-                // fully submitted frame; no need to copy or draw UI overlays here.
-                self.flush();
+                // Do not flush here. On WASM, `context.flush(None)` still waited
+                // ~470ms after paint-once DONE (same as flush_and_submit). The
+                // intentional Partial yield after DONE only helps if we return
+                // immediately; hard sync belongs in present / ViewportReady.
+                if self.zoom_perf_active {
+                    self.zoom_perf_log(&format!(
+                        "frame#{} Partial.flush(skip) 0ms",
+                        self.zoom_perf_frame
+                    ));
+                }
+            }
+            FrameType::ViewportReady => {
+                // Visible tiles are done: present now so the user sees the
+                // viewport without waiting for interest-ring pre-render.
+                let t_p = performance::get_time();
+                if !self.options.is_fast_mode() && !self.options.is_interactive_transform() {
+                    let t_crop = performance::get_time();
+                    self.rebuild_backbuffer_crop_cache(tree);
+                    if self.zoom_perf_active {
+                        self.zoom_perf_log(&format!(
+                            "frame#{} rebuild_backbuffer_crop_cache {}ms",
+                            self.zoom_perf_frame,
+                            performance::get_time() - t_crop
+                        ));
+                    }
+                }
+                self.present_frame(tree);
+                self.viewport_presented = true;
+                wapi::notify_tiles_render_complete!();
+                crate::get_gpu_state().context.flush_and_submit();
+                let _ = self.restore_paint_surfaces_to_viewport();
+                if self.zoom_perf_active {
+                    self.zoom_perf_log(&format!(
+                        "frame#{} ViewportReady.present+flush {}ms",
+                        self.zoom_perf_frame,
+                        performance::get_time() - t_p
+                    ));
+                    self.zoom_perf_end("ViewportReady (visible tiles done)");
+                }
             }
             FrameType::Full => {
-                // A full-quality frame is now complete. Rebuild the per-shape crop
-                // cache from the clean Backbuffer (no UI overlay yet) so that
-                // interactive drag backgrounds don't include the grid overlay.
-                if !self.options.is_fast_mode() && !self.options.is_interactive_transform() {
-                    self.rebuild_backbuffer_crop_cache(tree);
+                self.sharp_tile_refill = false;
+                if !self.viewport_presented {
+                    // A full-quality frame is now complete (no early viewport
+                    // present). Rebuild crop cache and present.
+                    let t_p = performance::get_time();
+                    if !self.options.is_fast_mode() && !self.options.is_interactive_transform() {
+                        self.rebuild_backbuffer_crop_cache(tree);
+                    }
+                    self.present_frame(tree);
+                    wapi::notify_tiles_render_complete!();
+                    let _ = self.restore_paint_surfaces_to_viewport();
+                    if self.zoom_perf_active {
+                        self.zoom_perf_log(&format!(
+                            "frame#{} Full.present {}ms",
+                            self.zoom_perf_frame,
+                            performance::get_time() - t_p
+                        ));
+                        self.zoom_perf_end("Full");
+                    }
                 }
-                // present_frame: copy clean Backbuffer → Target, draw UI/debug
-                // overlays on Target only, then flush. Backbuffer stays overlay-free.
-                self.present_frame(tree);
-                wapi::notify_tiles_render_complete!();
+                // If we already presented at ViewportReady, interest fill is
+                // done; Target already shows the viewport.
+                if self.zoom_perf_active {
+                    self.zoom_perf_end("Full (after ViewportReady interest fill)");
+                }
                 performance::end_measure!("render");
             }
         }
@@ -2527,10 +3160,10 @@ impl RenderState {
         // Restore render-surface transforms for the workspace context.
         // If we have a current tile, restore its tile render context; otherwise
         // fall back to restoring the previous render_area (may be empty).
-        let workspace_scale = self.get_scale();
         if let Some(tile) = self.current_tile {
             self.update_render_context(tile);
         } else if !self.render_area.is_empty() {
+            let workspace_scale = self.get_paint_scale();
             self.surfaces
                 .update_render_context(self.render_area, workspace_scale);
         }
@@ -2543,7 +3176,8 @@ impl RenderState {
         if iteration % self.options.node_batch_threshold != 0 {
             return false;
         }
-        if performance::get_time() - timestamp <= self.options.max_blocking_time_ms {
+        let budget = self.render_time_budget_ms();
+        if performance::get_time() - timestamp <= budget {
             return false;
         }
 
@@ -2560,6 +3194,55 @@ impl RenderState {
         }
 
         true
+    }
+
+    /// Per-frame CPU budget for progressive tile work.
+    #[inline]
+    fn render_time_budget_ms(&self) -> i32 {
+        // Sharp HiDPI tiles are expensive (1024² at DPR=2); keep slices short
+        // so the frontend stays responsive after zoom.
+        if self.sharp_tile_refill {
+            return self.options.max_blocking_time_ms.min(8).max(4);
+        }
+        self.options.max_blocking_time_ms
+    }
+
+    /// Skip all drop/inner shadows in fast mode, or when even a large design-space
+    /// shadow would be subpixel. Otherwise filter per shadow via
+    /// [`Shadow::is_perceptible_at_scale_for`] (stricter for recursive shapes).
+    #[inline]
+    pub(crate) fn should_skip_drop_shadows(&self) -> bool {
+        if self.options.is_fast_mode() {
+            return true;
+        }
+        let scale = self.get_scale();
+        scale * crate::shapes::DROP_SHADOW_LARGE_DESIGN_PX
+            < crate::shapes::DROP_SHADOW_MIN_DEVICE_PX
+    }
+
+    /// Push pending GPU work without waiting so Partial `flush_and_submit`
+    /// does not absorb an entire paint-region's worth of ops in one spike.
+    #[inline]
+    fn soft_flush_gpu(&mut self) {
+        crate::get_gpu_state().context.flush(None);
+    }
+
+    /// Normalize the render time budget start.
+    ///
+    /// - Frontend sometimes passes `0` (finalize-view / debounced zoom-end).
+    /// - rAF may hand a timestamp that is already older than the budget when
+    ///   the handler runs late. Using that stamp made `should_stop_rendering`
+    ///   yield after a few nodes with ~0ms of real work.
+    #[inline]
+    fn render_budget_start(&self, timestamp: i32) -> i32 {
+        let now = performance::get_time();
+        if timestamp <= 0 {
+            return now;
+        }
+        if now - timestamp > self.options.max_blocking_time_ms {
+            return now;
+        }
+        timestamp
     }
 
     #[inline]
@@ -2814,7 +3497,7 @@ impl RenderState {
             .current_tile
             .ok_or(Error::CriticalError("Current tile not found".to_string()))?;
         let offset = self.viewbox.get_offset();
-        Ok(tile.get_rect_with_offset(&offset))
+        Ok(tile.get_rect_with_offset(&offset, tiles::device_tile_size_px(self.viewbox.dpr)))
     }
 
     pub fn get_rect_bounds(&mut self, rect: skia::Rect) -> Rect {
@@ -2842,15 +3525,16 @@ impl RenderState {
 
     pub fn get_aligned_tile_bounds(&mut self, tile: tiles::Tile) -> Rect {
         let scale = self.get_scale();
+        let device_tile = tiles::device_tile_size_px(self.viewbox.dpr);
         let start_tile_x =
-            (self.viewbox.area.left * scale / tiles::TILE_SIZE).floor() * tiles::TILE_SIZE;
+            (self.viewbox.area.left * scale / device_tile).floor() * device_tile;
         let start_tile_y =
-            (self.viewbox.area.top * scale / tiles::TILE_SIZE).floor() * tiles::TILE_SIZE;
+            (self.viewbox.area.top * scale / device_tile).floor() * device_tile;
         Rect::from_xywh(
-            (tile.x() as f32 * tiles::TILE_SIZE) - start_tile_x,
-            (tile.y() as f32 * tiles::TILE_SIZE) - start_tile_y,
-            tiles::TILE_SIZE,
-            tiles::TILE_SIZE,
+            (tile.x() as f32 * device_tile) - start_tile_x,
+            (tile.y() as f32 * device_tile) - start_tile_y,
+            device_tile,
+            device_tile,
         )
     }
 
@@ -3097,6 +3781,7 @@ impl RenderState {
 
     /// Renders element drop shadows to DropShadows surface and composites to Current.
     /// Used for both normal shadow rendering and pre-layer rendering (frame_clip_layer_blur).
+    /// Returns `true` when at least one visible drop shadow was composited.
     #[allow(clippy::too_many_arguments)]
     fn render_element_drop_shadows_and_composite(
         &mut self,
@@ -3107,14 +3792,31 @@ impl RenderState {
         scale: f32,
         node_render_state: &NodeRenderState,
         target_surface: SurfaceId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // Avoid a blank DropShadows→Current blit + clear on every shape without
+        // shadows. Callers must still touch DropShadows once per tile when this
+        // returns false (see `drop_shadows_ops_warmed`).
+        if self.should_skip_drop_shadows()
+            || !element
+                .drop_shadows_visible()
+                .any(|s| s.is_perceptible_at_scale_for(scale, element.is_recursive()))
+        {
+            return Ok(false);
+        }
+
         let element_extrect = extrect.get_or_insert_with(|| element.extrect(tree, scale));
         let inherited_layer_blur = match element.shape_type {
             Type::Frame(_) | Type::Group(_) => element.blur,
             _ => None,
         };
 
+        let recursive = element.is_recursive();
+        let mut rendered_any = false;
         for shadow in element.drop_shadows_visible() {
+            if !shadow.is_perceptible_at_scale_for(scale, recursive) {
+                continue;
+            }
+            rendered_any = true;
             let paint = skia::Paint::default();
             let layer_rec = skia::canvas::SaveLayerRec::default().paint(&paint);
             self.surfaces
@@ -3206,6 +3908,10 @@ impl RenderState {
             self.surfaces.canvas(SurfaceId::DropShadows).restore();
         }
 
+        if !rendered_any {
+            return Ok(false);
+        }
+
         if let Some(clips) = clip_bounds.as_ref() {
             let antialias = !self.options.is_fast_mode()
                 && element.should_use_antialias(scale, self.options.antialias_threshold);
@@ -3222,7 +3928,7 @@ impl RenderState {
         self.surfaces
             .canvas(SurfaceId::DropShadows)
             .clear(skia::Color::TRANSPARENT);
-        Ok(())
+        Ok(true)
     }
 
     pub fn render_shape_tree_partial_uncached(
@@ -3457,13 +4163,20 @@ impl RenderState {
                 // the layer blur (which would make it more diffused than without clipping)
                 let shadow_before_layer = !node_render_state.is_root()
                     && self.focus_mode.is_active()
-                    && !self.options.is_fast_mode()
+                    && !self.should_skip_drop_shadows()
                     && !matches!(element.shape_type, Type::Text(_))
                     && Self::frame_clip_layer_blur(element).is_some()
-                    && element.drop_shadows_visible().next().is_some();
+                    && element
+                        .drop_shadows_visible()
+                        .any(|s| s.is_perceptible_at_scale_for(scale, element.is_recursive()));
 
                 if shadow_before_layer {
-                    self.render_element_drop_shadows_and_composite(
+                    let t_shadow = if self.zoom_perf_active {
+                        performance::get_time()
+                    } else {
+                        0
+                    };
+                    if self.render_element_drop_shadows_and_composite(
                         element,
                         tree,
                         &mut extrect,
@@ -3471,21 +4184,43 @@ impl RenderState {
                         scale,
                         &node_render_state,
                         target_surface,
-                    )?;
+                    )? {
+                        if self.zoom_perf_active {
+                            self.zoom_perf_shadow_ms += performance::get_time() - t_shadow;
+                            self.zoom_perf_shadow_nodes += 1;
+                        }
+                        self.drop_shadows_ops_warmed = true;
+                    }
                 }
 
                 // Render background blur BEFORE save_layer so it modifies
                 // the backdrop independently of the shape's opacity.
                 if !node_render_state.is_root() && self.focus_mode.is_active() {
+                    let t_blur = if self.zoom_perf_active {
+                        performance::get_time()
+                    } else {
+                        0
+                    };
                     self.render_background_blur(element, target_surface);
+                    if self.zoom_perf_active {
+                        self.zoom_perf_blur_ms += performance::get_time() - t_blur;
+                    }
                 }
 
+                let t_enter = if self.zoom_perf_active {
+                    performance::get_time()
+                } else {
+                    0
+                };
                 self.render_shape_enter(element, mask, clip_bounds.as_ref(), target_surface);
+                if self.zoom_perf_active {
+                    self.zoom_perf_enter_ms += performance::get_time() - t_enter;
+                }
             }
 
             if !node_render_state.is_root() && self.focus_mode.is_active() {
-                // Skip expensive drop shadow rendering in fast mode (during pan/zoom).
-                let skip_shadows = self.options.is_fast_mode();
+                // Skip expensive drop shadows in fast mode and at overview zooms.
+                let skip_shadows = self.should_skip_drop_shadows();
 
                 // Skip shadow block when already rendered before the layer (frame_clip_layer_blur)
                 let shadows_already_rendered = Self::frame_clip_layer_blur(element).is_some();
@@ -3495,7 +4230,12 @@ impl RenderState {
                     && !shadows_already_rendered
                     && !matches!(element.shape_type, Type::Text(_))
                 {
-                    self.render_element_drop_shadows_and_composite(
+                    let t_shadow = if self.zoom_perf_active {
+                        performance::get_time()
+                    } else {
+                        0
+                    };
+                    if self.render_element_drop_shadows_and_composite(
                         element,
                         tree,
                         &mut extrect,
@@ -3503,11 +4243,32 @@ impl RenderState {
                         scale,
                         &node_render_state,
                         target_surface,
-                    )?;
-                } else {
-                    // This is necessary or the later flush_and_submit will be very slow
+                    )? {
+                        if self.zoom_perf_active {
+                            self.zoom_perf_shadow_ms += performance::get_time() - t_shadow;
+                            self.zoom_perf_shadow_nodes += 1;
+                        }
+                        // Real shadow composite already clears DropShadows.
+                        self.drop_shadows_ops_warmed = true;
+                    }
+                }
+
+                if !self.drop_shadows_ops_warmed {
+                    // Touch DropShadows→Current once per tile when no shape has
+                    // composited real shadows yet. Omitting this entirely made
+                    // flush_and_submit very slow (ops-task ordering); repeating
+                    // it per shape was wasted GPU work.
+                    let t_warm = if self.zoom_perf_active {
+                        performance::get_time()
+                    } else {
+                        0
+                    };
                     self.surfaces
                         .draw_into(SurfaceId::DropShadows, target_surface, None);
+                    if self.zoom_perf_active {
+                        self.zoom_perf_shadow_warmup_ms += performance::get_time() - t_warm;
+                    }
+                    self.drop_shadows_ops_warmed = true;
                 }
 
                 // For frames without clip_content, inner strokes must render after children in
@@ -3526,6 +4287,12 @@ impl RenderState {
                     Cow::Borrowed(element)
                 };
 
+                let is_text = matches!(element_for_inline.shape_type, Type::Text(_));
+                let t_shape = if self.zoom_perf_active {
+                    performance::get_time()
+                } else {
+                    0
+                };
                 self.render_shape(
                     &element_for_inline,
                     clip_bounds.clone(),
@@ -3539,10 +4306,15 @@ impl RenderState {
                     None,
                     target_surface,
                 )?;
-
-                self.surfaces
-                    .canvas(SurfaceId::DropShadows)
-                    .clear(skia::Color::TRANSPARENT);
+                if self.zoom_perf_active {
+                    let dt = performance::get_time() - t_shape;
+                    self.zoom_perf_shape_ms += dt;
+                    self.zoom_perf_nodes += 1;
+                    if is_text {
+                        self.zoom_perf_text_ms += dt;
+                        self.zoom_perf_text_nodes += 1;
+                    }
+                }
             } else if visited_children {
                 self.draw_shape_surface_stack_into(Some(element), target_surface);
             }
@@ -3610,7 +4382,15 @@ impl RenderState {
                 }
             }
 
-            // We try to avoid doing too many calls to get_time
+            // Kick GPU work while the walker continues. Skip during paint-once:
+            // on WASM `flush(None)` still syncs and the final Partial paid ~470ms;
+            // mid-chunk waits also inflate walker time. Present flushes instead.
+            if allow_stop
+                && self.paint_region.is_none()
+                && iteration % self.options.node_batch_threshold == 0
+            {
+                self.soft_flush_gpu();
+            }
             if allow_stop && self.should_stop_rendering(iteration, timestamp) {
                 return Ok((is_empty, true));
             }
@@ -3618,6 +4398,212 @@ impl RenderState {
         }
 
         Ok((is_empty, false))
+    }
+
+    fn update_render_context_for_area(&mut self, area: Rect) {
+        let scale = self.get_paint_scale();
+        self.render_area = area;
+        let margins = self.surfaces.margins();
+        let margin_w = margins.width as f32 / scale;
+        let margin_h = margins.height as f32 / scale;
+        self.render_area_with_margins = skia::Rect::from_ltrb(
+            self.render_area.left - margin_w,
+            self.render_area.top - margin_h,
+            self.render_area.right + margin_w,
+            self.render_area.bottom + margin_h,
+        );
+        self.surfaces.update_render_context(self.render_area, scale);
+    }
+
+    /// Drain pending uncached tiles into a paint-once region when safe.
+    /// Returns true when `paint_region` was started and nodes were seeded.
+    ///
+    /// Used for the soft settle pass (DPR≤1 fill-rate, one tree walk). The
+    /// sharp HiDPI refill sets `sharp_tile_refill` and skips this path.
+    fn try_begin_paint_region(
+        &mut self,
+        root_ids: &[Uuid],
+        tree: ShapesPoolRef,
+    ) -> Result<bool> {
+        if self.viewer_masked_pass() || self.options.is_interactive_transform() {
+            return Ok(false);
+        }
+        // Sharp HiDPI pass: walk/paint per tile at full view DPR.
+        if self.sharp_tile_refill {
+            return Ok(false);
+        }
+        if self.paint_region.is_some() || !self.pending_nodes.is_empty() {
+            return Ok(false);
+        }
+
+        let label = if self.options.content_quality() == ContentQuality::Interactive
+            || self.pending_tiles.has_deferred_interest()
+        {
+            "visible"
+        } else {
+            "interest"
+        };
+
+        let mut region_tiles = Vec::new();
+        let mut remaining = Vec::new();
+        for tile in self.pending_tiles.list.drain(..) {
+            if self.surfaces.has_cached_tile_surface(tile) {
+                continue;
+            }
+            if self.tiles.is_empty_at(tile) {
+                remaining.push(tile);
+                continue;
+            }
+            region_tiles.push(tile);
+        }
+        self.pending_tiles.list = remaining;
+
+        if region_tiles.is_empty() {
+            return Ok(false);
+        }
+
+        let view_scale = self.get_scale();
+        let paint_scale = self.get_paint_scale();
+        let mut area = Rect::new_empty();
+        for tile in &region_tiles {
+            let r = tiles::get_tile_rect(*tile, view_scale, self.viewbox.dpr);
+            if area.is_empty() {
+                area = r;
+            } else {
+                area.join(r);
+            }
+        }
+
+        // No banding: one paint-once of the whole pending set, or per-tile.
+        // Fit is against GPU max texture — Current is resized to the region below.
+        if region_tiles.len() == 1
+            || !self
+                .surfaces
+                .region_fits_paint_surface(area, paint_scale)
+        {
+            self.pending_tiles.list.extend(region_tiles);
+            return Ok(false);
+        }
+
+        // Shrink Current (+ layers) to the region so soft settle does not clear /
+        // flush a HiDPI viewport-sized surface (ZOOM-PERF present flush ~220ms).
+        let need = self.surfaces.paint_region_need_dims(area, paint_scale);
+        self.surfaces.resize_paint_surfaces_to(need)?;
+
+        self.update_render_context_for_area(area);
+        self.current_tile = Some(region_tiles[0]);
+        self.current_tile_had_shapes = true;
+        self.tile_atlas_flushed = false;
+        self.drop_shadows_ops_warmed = false;
+
+        let mut shape_ids: HashSet<Uuid> = HashSet::default();
+        let mut region_has_bg_blur = false;
+        for tile in &region_tiles {
+            if let Some(ids) = self.tiles.get_shapes_at(*tile) {
+                for id in ids {
+                    shape_ids.insert(*id);
+                    if !region_has_bg_blur {
+                        region_has_bg_blur = tree
+                            .get(id)
+                            .is_some_and(|s| s.visible_background_blur().is_some());
+                    }
+                }
+            }
+        }
+
+        let mut valid_ids = Vec::new();
+        if region_has_bg_blur {
+            valid_ids.extend(root_ids.iter().copied());
+        } else {
+            for root_id in root_ids {
+                if shape_ids.contains(root_id) {
+                    valid_ids.push(*root_id);
+                }
+            }
+        }
+
+        if valid_ids.is_empty() {
+            self.pending_tiles.list.extend(region_tiles);
+            return Ok(false);
+        }
+
+        if self.zoom_perf_active {
+            self.zoom_perf_log(&format!(
+                "region={} START tiles={} shapes={} roots={} bg_blur={} skip_shadows={} zoom={:.3} paint_scale={:.3} view_scale={:.3} area=({:.1},{:.1},{:.1}x{:.1}) {}",
+                label,
+                region_tiles.len(),
+                shape_ids.len(),
+                valid_ids.len(),
+                region_has_bg_blur,
+                self.should_skip_drop_shadows(),
+                self.viewbox.zoom,
+                paint_scale,
+                view_scale,
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
+                self.surfaces.paint_diag_summary()
+            ));
+        }
+
+        self.pending_nodes
+            .extend(valid_ids.into_iter().map(|id| NodeRenderState {
+                id,
+                visited_children: false,
+                clip_bounds: None,
+                visited_mask: false,
+                mask: false,
+                flattened: false,
+            }));
+
+        self.paint_region = Some(PaintRegion {
+            tiles: region_tiles,
+            label,
+        });
+        Ok(true)
+    }
+
+    fn apply_paint_region_to_atlas(&mut self, region: &PaintRegion) -> Result<()> {
+        if self.tile_atlas_flushed {
+            crate::get_gpu_state().context.flush_and_submit();
+        }
+        self.cache_cleared_this_render = true;
+        let view_scale = self.get_scale();
+        let paint_scale = self.get_paint_scale();
+        let render_area = self.render_area;
+
+        for tile in &region.tiles {
+            let tile_doc_rect = tiles::get_tile_rect(*tile, view_scale, self.viewbox.dpr);
+            let src = self.surfaces.tile_drawable_src_in_region(
+                tile_doc_rect,
+                render_area,
+                paint_scale,
+            );
+            let aligned = self.get_aligned_tile_bounds(*tile);
+            self.surfaces.draw_current_src_into_tile_atlas(
+                &self.tile_viewbox,
+                tile,
+                &aligned,
+                true,
+                tile_doc_rect,
+                src,
+            );
+        }
+        // Do not restore Current here — recreating surfaces can sync the GPU
+        // and reintroduce the DONE-frame hitch. Restore after present.
+        Ok(())
+    }
+
+    /// Grow Current back to viewport + interest pad after a region-sized paint-once.
+    fn restore_paint_surfaces_to_viewport(&mut self) -> Result<()> {
+        let dpr_width = (self.viewbox.width() * self.options.dpr).floor() as i32;
+        let dpr_height = (self.viewbox.height() * self.options.dpr).floor() as i32;
+        self.surfaces.resize_paint_surfaces(
+            dpr_width,
+            dpr_height,
+            self.options.dpr_viewport_interest_area_threshold,
+        )
     }
 
     pub fn render_shape_tree_partial(
@@ -3648,9 +4634,23 @@ impl RenderState {
                 // a previous pass; otherwise pass-1 pixels can leak into pass 2.
                 if self.viewer_masked_pass() || !self.surfaces.has_cached_tile_surface(current_tile)
                 {
+                    let zoom_perf = self.zoom_perf_active;
+                    let t_tile = performance::get_time();
+                    let shapes_n = self
+                        .tiles
+                        .get_shapes_at(current_tile)
+                        .map(|ids| ids.len())
+                        .unwrap_or(0);
+                    let nodes_before = self.pending_nodes.len();
+                    let shadows_before = self.drop_shadows_ops_warmed;
+                    if zoom_perf {
+                        self.zoom_perf_reset_walker();
+                    }
+
                     performance::begin_measure!("render_shape_tree::uncached");
                     let (is_empty, early_return) = self
                         .render_shape_tree_partial_uncached(tree, timestamp, allow_stop, false)?;
+                    let walker_ms = performance::get_time() - t_tile;
 
                     #[cfg(target_arch = "wasm32")]
                     if self.options.capture_frames > 0 {
@@ -3658,36 +4658,126 @@ impl RenderState {
                     }
 
                     if early_return {
+                        if zoom_perf {
+                            let breakdown = self.zoom_perf_walker_summary();
+                            if let Some(ref region) = self.paint_region {
+                                self.zoom_perf_log(&format!(
+                                    "region={} YIELD walker={}ms tiles={} nodes {}->{} shadows_warmed={}->{} | {}",
+                                    region.label,
+                                    walker_ms,
+                                    region.tiles.len(),
+                                    nodes_before,
+                                    self.pending_nodes.len(),
+                                    shadows_before,
+                                    self.drop_shadows_ops_warmed,
+                                    breakdown
+                                ));
+                            } else {
+                                self.zoom_perf_log(&format!(
+                                    "tile=({},{}) YIELD walker={}ms shapes={} nodes {}->{} shadows_warmed={}->{} | {}",
+                                    current_tile.0,
+                                    current_tile.1,
+                                    walker_ms,
+                                    shapes_n,
+                                    nodes_before,
+                                    self.pending_nodes.len(),
+                                    shadows_before,
+                                    self.drop_shadows_ops_warmed,
+                                    breakdown
+                                ));
+                            }
+                        }
                         self.viewer_render_root = None;
                         return Ok(FrameType::Partial);
                     }
                     performance::end_measure!("render_shape_tree::uncached");
 
-                    let tile_rect = self.get_current_tile_bounds()?;
-                    // Composite if the walker did work in this PAF (`!is_empty`) OR
-                    // the tile has unfinished work from a previous PAF
-                    // (`current_tile_had_shapes` was set when we populated pending_nodes
-                    // for this tile).
-                    if !is_empty || self.current_tile_had_shapes {
-                        if self.options.is_interactive_transform() {
-                            // During drag, avoid snapshot-based caching. Draw Current directly
-                            // into Target (and Cache) to reduce stalls.
-                            self.surfaces.draw_current_tile_into_backbuffer(
-                                &tile_rect,
-                                self.background_color,
-                                surfaces::DrawOnCache::Yes,
-                            );
-                        } else {
-                            self.apply_render_to_final_canvas()?;
+                    let mut apply_ms = 0;
+                    if let Some(region) = self.paint_region.take() {
+                        if !is_empty || self.current_tile_had_shapes {
+                            let t_apply = performance::get_time();
+                            self.apply_paint_region_to_atlas(&region)?;
+                            apply_ms = performance::get_time() - t_apply;
                         }
+                        if zoom_perf {
+                            let breakdown = self.zoom_perf_walker_summary();
+                            self.zoom_perf_log(&format!(
+                                "region={} DONE walker={}ms crop={}ms total={}ms tiles={} nodes {}->{} shadows_warmed={}->{} | {}",
+                                region.label,
+                                walker_ms,
+                                apply_ms,
+                                performance::get_time() - t_tile,
+                                region.tiles.len(),
+                                nodes_before,
+                                self.pending_nodes.len(),
+                                shadows_before,
+                                self.drop_shadows_ops_warmed,
+                                breakdown
+                            ));
+                        }
+                        // Soft paint-once can be large; yield so the UI can run.
+                        if allow_stop {
+                            self.current_tile = None;
+                            self.viewer_render_root = None;
+                            return Ok(FrameType::Partial);
+                        }
+                    } else {
+                        let tile_rect = self.get_current_tile_bounds()?;
+                        // Composite if the walker did work in this PAF (`!is_empty`) OR
+                        // the tile has unfinished work from a previous PAF
+                        // (`current_tile_had_shapes` was set when we populated pending_nodes
+                        // for this tile).
+                        if !is_empty || self.current_tile_had_shapes {
+                            let t_apply = performance::get_time();
+                            if self.options.is_interactive_transform() {
+                                // During drag, avoid snapshot-based caching. Draw Current directly
+                                // into Target (and Cache) to reduce stalls.
+                                self.surfaces.draw_current_tile_into_backbuffer(
+                                    &tile_rect,
+                                    self.background_color,
+                                    surfaces::DrawOnCache::No,
+                                );
+                            } else {
+                                self.apply_render_to_final_canvas()?;
+                            }
+                            apply_ms = performance::get_time() - t_apply;
 
-                        if self.options.is_debug_visible() {
-                            debug::render_workspace_current_tile(
-                                self,
-                                "".to_string(),
-                                current_tile,
-                                tile_rect,
-                            );
+                            if self.options.is_debug_visible() {
+                                debug::render_workspace_current_tile(
+                                    self,
+                                    "".to_string(),
+                                    current_tile,
+                                    tile_rect,
+                                );
+                            }
+                        }
+                        if zoom_perf {
+                            let breakdown = self.zoom_perf_walker_summary();
+                            self.zoom_perf_log(&format!(
+                                "tile=({},{}) DONE walker={}ms apply={}ms total={}ms shapes={} nodes {}->{} shadows_warmed={}->{} | {}",
+                                current_tile.0,
+                                current_tile.1,
+                                walker_ms,
+                                apply_ms,
+                                performance::get_time() - t_tile,
+                                shapes_n,
+                                nodes_before,
+                                self.pending_nodes.len(),
+                                shadows_before,
+                                self.drop_shadows_ops_warmed,
+                                breakdown
+                            ));
+                        }
+                        // Sharp HiDPI: at most one tile per rAF. Also yield when
+                        // the frame budget is already spent.
+                        if allow_stop
+                            && (self.sharp_tile_refill
+                                || performance::get_time() - timestamp
+                                    > self.render_time_budget_ms())
+                        {
+                            self.current_tile = None;
+                            self.viewer_render_root = None;
+                            return Ok(FrameType::Partial);
                         }
                     }
                 } else if self.tiles.is_empty_at(current_tile) {
@@ -3699,6 +4789,11 @@ impl RenderState {
                 .canvas(SurfaceId::Current)
                 .clear(self.background_color);
 
+            // Prefer paint-once for the remaining uncached batch (visible or interest).
+            if self.try_begin_paint_region(&root_ids, tree)? {
+                continue;
+            }
+
             // If we finish processing every node rendering is complete
             // let's check if there are more pending nodes
             if let Some(next_tile) = self.pending_tiles.pop() {
@@ -3709,46 +4804,64 @@ impl RenderState {
                 // empty tile.
                 self.current_tile_had_shapes = false;
                 self.tile_atlas_flushed = false;
+                self.drop_shadows_ops_warmed = false;
 
                 let viewer_masked_pass = self.viewer_masked_pass();
 
-                let Some(ids) = self.tiles.get_shapes_at(next_tile) else {
-                    // If the tile is empty we do not need to render it.
-                    continue;
-                };
+                // Scope the `tiles` borrow from `get_shapes_at` so it ends
+                // before `zoom_perf_log` (needs `&self`).
+                let (shapes_n, valid_ids, tile_has_bg_blur) = {
+                    let Some(ids) = self.tiles.get_shapes_at(next_tile) else {
+                        // If the tile is empty we do not need to render it.
+                        continue;
+                    };
 
-                // Never skip based on cached surfaces during viewer masked passes.
-                if !viewer_masked_pass && self.surfaces.has_cached_tile_surface(next_tile) {
-                    // If the tile is cached, then we do not need to
-                    // render it.
-                    continue;
-                }
+                    // Never skip based on cached surfaces during viewer masked passes.
+                    if !viewer_masked_pass && self.surfaces.has_cached_tile_surface(next_tile) {
+                        // If the tile is cached, then we do not need to
+                        // render it.
+                        continue;
+                    }
 
-                // Check if any shape on this tile has a background blur.
-                // If so, we need ALL root shapes rendered (not just those
-                // assigned to this tile) because the blur snapshots Current
-                // which must contain the shapes behind it.
-                let tile_has_bg_blur = ids.iter().any(|id| {
-                    tree.get(id)
-                        .is_some_and(|s| s.visible_background_blur().is_some())
-                });
+                    // Check if any shape on this tile has a background blur.
+                    // If so, we need ALL root shapes rendered (not just those
+                    // assigned to this tile) because the blur snapshots Current
+                    // which must contain the shapes behind it.
+                    let tile_has_bg_blur = ids.iter().any(|id| {
+                        tree.get(id)
+                            .is_some_and(|s| s.visible_background_blur().is_some())
+                    });
 
-                // We only need first level shapes, in the same order as the parent node.
-                //
-                // During interactive transforms we may invalidate only the modified shapes
-                // (to avoid massive ancestor eviction). However, we still composite full
-                // tiles (we clear the tile rect before drawing Current), so we must render
-                // all root shapes that can contribute to this tile; otherwise, unchanged
-                // siblings inside the same tile would disappear.
-                let mut valid_ids = Vec::with_capacity(ids.len());
-                if self.options.is_interactive_transform() || tile_has_bg_blur {
-                    valid_ids.extend(root_ids.iter().copied());
-                } else {
-                    for root_id in root_ids.iter() {
-                        if ids.contains(root_id) {
-                            valid_ids.push(*root_id);
+                    // We only need first level shapes, in the same order as the parent node.
+                    //
+                    // During interactive transforms we may invalidate only the modified shapes
+                    // (to avoid massive ancestor eviction). However, we still composite full
+                    // tiles (we clear the tile rect before drawing Current), so we must render
+                    // all root shapes that can contribute to this tile; otherwise, unchanged
+                    // siblings inside the same tile would disappear.
+                    let shapes_n = ids.len();
+                    let mut valid_ids = Vec::with_capacity(shapes_n);
+                    if self.options.is_interactive_transform() || tile_has_bg_blur {
+                        valid_ids.extend(root_ids.iter().copied());
+                    } else {
+                        for root_id in root_ids.iter() {
+                            if ids.contains(root_id) {
+                                valid_ids.push(*root_id);
+                            }
                         }
                     }
+                    (shapes_n, valid_ids, tile_has_bg_blur)
+                };
+
+                if self.zoom_perf_active {
+                    self.zoom_perf_log(&format!(
+                        "tile=({},{}) START shapes={} roots={} bg_blur={}",
+                        next_tile.0,
+                        next_tile.1,
+                        shapes_n,
+                        valid_ids.len(),
+                        tile_has_bg_blur
+                    ));
                 }
 
                 if !valid_ids.is_empty() {
@@ -3765,8 +4878,18 @@ impl RenderState {
                         flattened: false,
                     }));
             } else {
-                // If there are no more pending tiles, stop.
-                should_stop = true;
+                // Visible tiles finished. Promote deferred interest-ring work
+                // so pan/zoom pre-render still happens, but yield first when
+                // allowed so continue_render_loop can present the viewport.
+                if self.pending_tiles.promote_deferred_interest() {
+                    if allow_stop {
+                        should_stop = true;
+                    }
+                    // Sync path (allow_stop=false): keep looping on interest
+                    // tiles in the same call without an early present.
+                } else {
+                    should_stop = true;
+                }
             }
         }
 
@@ -3782,6 +4905,12 @@ impl RenderState {
         // full render would reuse the low-quality tiles.
         if !self.options.is_fast_mode() {
             self.cached_viewbox = self.viewbox;
+        }
+
+        // Visible done with interest still queued and we yielded: present
+        // viewport now, keep Partial-like rAFs for the ring.
+        if allow_stop && !self.pending_tiles.list.is_empty() {
+            return Ok(FrameType::ViewportReady);
         }
 
         Ok(FrameType::Full)
@@ -3801,7 +4930,7 @@ impl RenderState {
     pub fn get_tiles_for_shape(&mut self, shape: &Shape, tree: ShapesPoolRef) -> TileRect {
         let scale = self.get_scale();
         let extrect = self.get_cached_extrect(shape, tree, scale);
-        let tile_size = tiles::get_tile_size(scale);
+        let tile_size = tiles::get_tile_size(scale, self.viewbox.dpr);
         let shape_tiles = tiles::get_tiles_for_rect(extrect, tile_size);
         let interest_rect = &self.tile_viewbox.interest_rect;
         // Calculate the intersection of shape_tiles with interest_rect
@@ -3958,11 +5087,14 @@ impl RenderState {
     pub fn rebuild_tile_index(&mut self, tree: ShapesPoolRef) {
         let zoom_changed = self.zoom_changed();
         performance::begin_measure!("rebuild_tile_index");
+        let t0 = performance::get_time();
+        let mut shapes_visited = 0u32;
         let mut nodes = Vec::<Uuid>::with_capacity(64);
         nodes.push(Uuid::nil());
         while let Some(shape_id) = nodes.pop() {
             if let Some(shape) = tree.get(&shape_id) {
                 if shape_id != Uuid::nil() {
+                    shapes_visited += 1;
                     if zoom_changed {
                         let _ = self.update_shape_tiles(shape, tree);
                     } else {
@@ -3976,6 +5108,14 @@ impl RenderState {
                 }
             }
         }
+        if self.zoom_perf_active {
+            self.zoom_perf_log(&format!(
+                "rebuild_tile_index inner {}ms top_level_shapes={} zoom_changed={}",
+                performance::get_time() - t0,
+                shapes_visited,
+                zoom_changed
+            ));
+        }
         performance::end_measure!("rebuild_tile_index");
     }
 
@@ -3984,14 +5124,9 @@ impl RenderState {
 
         self.rebuild_tile_index(tree);
 
-        // Zoom changes world tile size: a partial cache update would mix scales in the
-        // mosaic and glitch. Same zoom as last finished render (typical pan): drop only
-        // tile textures and keep the cache canvas for render_from_cache.
-        if self.zoom_changed() {
-            self.surfaces.remove_cached_tiles(self.background_color);
-        } else {
-            self.surfaces.invalidate_tile_cache();
-        }
+        // Drop tile sprites (wrong world-tile grid after zoom). Keep DocAtlas
+        // pixels so zoom-out preview can scale document coverage.
+        self.surfaces.invalidate_tile_cache();
 
         performance::end_measure!("rebuild_tiles_shallow");
     }
@@ -4121,6 +5256,32 @@ impl RenderState {
             return export_scale;
         }
         self.viewbox.get_scale()
+    }
+
+    /// Doc→pixel scale for *tile raster* surfaces (Current/Fills/… in single-tile mode).
+    ///
+    /// At full quality this equals [`Self::get_scale`] (`zoom * dpr`). During
+    /// interactive HiDPI LOD, atlas sprites are only `BASE` px wide so the CTM
+    /// must be `zoom` — otherwise shapes are drawn 2× too large into the tile.
+    pub fn get_raster_scale(&self) -> f32 {
+        if let Some((_, export_scale)) = self.export_context {
+            return export_scale;
+        }
+        let raster = self.surfaces.tile_size_px() as f32;
+        let world_tile =
+            tiles::get_tile_size(self.viewbox.get_scale(), self.viewbox.dpr).max(1e-6);
+        raster / world_tile
+    }
+
+    /// Scale matching the active paint CTM on Current/Fills/….
+    ///
+    /// Always [`Self::get_raster_scale`]: at full quality that equals view
+    /// scale (`zoom * dpr`); during interactive HiDPI LOD it is `zoom` so
+    /// paint-once and single-tile stamps both match DPR=1 fill-rate. Using
+    /// view scale for paint-once during soft settle re-introduced the DPR=2
+    /// zoom hitch (full-res walk, then another walk on sharp promote).
+    pub fn get_paint_scale(&self) -> f32 {
+        self.get_raster_scale()
     }
 
     pub fn zoom_changed(&self) -> bool {
