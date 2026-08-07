@@ -346,12 +346,17 @@
   (ct/duration {:minutes 10}))
 
 (defn- get-object-url
-  [{:keys [::presigner ::bucket ::prefix]} {:keys [id]} {:keys [max-age] :or {max-age default-max-age}}]
+  [{:keys [::presigner ::bucket ::prefix]} {:keys [id]}
+   {:keys [max-age content-disposition] :or {max-age default-max-age}}]
   (assert (ct/duration? max-age) "expected valid duration instance")
 
+  ;; The content-disposition option is signed into the presigned URL, so
+  ;; S3 sets that header on the response regardless of which client
+  ;; follows the redirect.
   (let [gor  (.. (GetObjectRequest/builder)
                  (bucket bucket)
                  (key (dm/str prefix (impl/id->path id)))
+                 (responseContentDisposition content-disposition)
                  (build))
         gopr (.. (GetObjectPresignRequest/builder)
                  (signatureDuration ^Duration max-age)

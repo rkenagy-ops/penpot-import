@@ -25,6 +25,16 @@
 (def ^:private default-signature-max-age
   (ct/duration {:hours 24 :minutes 15}))
 
+;; Stored objects hold bytes the user uploaded and are served from the
+;; application origin. Marking them as attachments keeps the browser from
+;; rendering them as a document: an SVG upload reached by direct
+;; navigation is otherwise parsed as an SVG document and runs the script
+;; elements it carries under the application origin. Embedding is
+;; unaffected, because browsers ignore this header for <img>, CSS
+;; @font-face and fetch/XHR.
+(def ^:private object-content-disposition
+  "attachment")
+
 ;; Buckets that are legitimately public and do not require authentication.
 ;; These are used by public shared board viewing, profile photos in UI,
 ;; and embedded export/binfile flows.
@@ -49,7 +59,9 @@
   [{:keys [::sto/storage ::signature-max-age ::cache-max-age] :as cfg} obj]
   (let [sig-max-age (or signature-max-age default-signature-max-age)
         cch-max-age (or cache-max-age default-cache-max-age)
-        {:keys [host port] :as url} (sto/get-object-url storage obj {:max-age sig-max-age})]
+        {:keys [host port] :as url} (sto/get-object-url storage obj
+                                                        {:max-age sig-max-age
+                                                         :content-disposition object-content-disposition})]
     {::yres/status  307
      ::yres/headers {"location" (str url)
                      "x-host"   (cond-> host port (str ":" port))
@@ -64,6 +76,7 @@
         mdata   (meta obj)
         headers {"x-accel-redirect" (:path purl)
                  "content-type" (:content-type mdata)
+                 "content-disposition" object-content-disposition
                  "cache-control" (str "max-age=" (inst-ms cch-max-age))}]
     {::yres/status 204
      ::yres/headers headers}))
