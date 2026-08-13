@@ -16,8 +16,8 @@ const NODE_BATCH_THRESHOLD: i32 = 3;
 const PARTIAL_GPU_DRAIN_EVERY_N: i32 = 64;
 /// Soft-drain during recursive drop-shadow passes (each silhouette or filter
 /// surface). The walker counts tree nodes, not shadow children re-rendered
-/// inside one frame, so frame shadows need a tighter cadence.
-const PARTIAL_GPU_DRAIN_SHADOW_EVERY_N: i32 = 2;
+/// inside one frame, so frame shadows drain after every heavy pass by default.
+const PARTIAL_GPU_DRAIN_SHADOW_EVERY_N: i32 = 1;
 const BLUR_DOWNSCALE_THRESHOLD: f32 = 8.0;
 const ANTIALIAS_THRESHOLD: f32 = 7.0;
 #[derive(Debug, Copy, Clone, PartialEq)]

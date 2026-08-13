@@ -31,8 +31,8 @@
   work; crop-cache rebuild is deferred to the later `Full` so the soft→sharp snap is
   compose+present only.
 - Drop-shadow cadence: walker soft-drains every N tree nodes; recursive frame shadows
-  also soft-drain every M silhouette/filter passes (`partial_gpu_drain_shadow_every_n`,
-  default 2) because one frame node can trigger many child re-renders.
+  flush Filter/DropShadows/TextDropShadows every silhouette pass (default every 1)
+  because one frame node can trigger many child re-renders with blur filter surfaces.
 - Interactive transforms are distinct from viewport fast mode. `set_modifiers_start` enables fast mode and interactive transform; interactive transform still flushes each animation frame.
 - During interactive transform, modifier tile invalidation is deferred to `render()` once per rAF. Outside interactive transform, `set_modifiers` rebuilds modifier tiles immediately.
 - `set_modifiers_end` disables fast/interactive state and cancels pending async render; the caller must request the final full-quality render.
