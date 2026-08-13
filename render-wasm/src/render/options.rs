@@ -14,6 +14,10 @@ const NODE_BATCH_THRESHOLD: i32 = 3;
 /// buffers bounded when many shapes paint cheaply to Current (release packs
 /// far more per budget than debug).
 const PARTIAL_GPU_DRAIN_EVERY_N: i32 = 64;
+/// Soft-drain during recursive drop-shadow passes (each silhouette or filter
+/// surface). The walker counts tree nodes, not shadow children re-rendered
+/// inside one frame, so frame shadows need a tighter cadence.
+const PARTIAL_GPU_DRAIN_SHADOW_EVERY_N: i32 = 2;
 const BLUR_DOWNSCALE_THRESHOLD: f32 = 8.0;
 const ANTIALIAS_THRESHOLD: f32 = 7.0;
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -35,6 +39,9 @@ pub struct RenderOptions {
     /// Soft-flush GPU every N nodes during progressive tile walks (see
     /// [`PARTIAL_GPU_DRAIN_EVERY_N`]).
     pub partial_gpu_drain_every_n: i32,
+    /// Soft-flush GPU every N drop-shadow silhouette passes (see
+    /// [`PARTIAL_GPU_DRAIN_SHADOW_EVERY_N`]).
+    pub partial_gpu_drain_shadow_every_n: i32,
     pub blur_downscale_threshold: f32,
     pub capture_frames: i32,
 }
@@ -52,6 +59,7 @@ impl Default for RenderOptions {
             max_blocking_time_ms: MAX_BLOCKING_TIME_MS,
             node_batch_threshold: NODE_BATCH_THRESHOLD,
             partial_gpu_drain_every_n: PARTIAL_GPU_DRAIN_EVERY_N,
+            partial_gpu_drain_shadow_every_n: PARTIAL_GPU_DRAIN_SHADOW_EVERY_N,
             blur_downscale_threshold: BLUR_DOWNSCALE_THRESHOLD,
             capture_frames: 0,
         }

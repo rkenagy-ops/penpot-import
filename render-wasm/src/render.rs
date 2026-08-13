@@ -424,6 +424,8 @@ pub(crate) struct RenderState {
     /// Visible tiles were already presented this pass; interest-ring fill may
     /// still be running. Final Full should not re-present.
     pub viewport_presented: bool,
+    /// Drop-shadow silhouette ops since the last shadow cadence drain (reset per tile).
+    shadow_gpu_ops_since_drain: i32,
 }
 
 pub struct InteractiveDragCrop {
@@ -609,6 +611,7 @@ impl RenderState {
             tile_atlas_flushed: false,
             drop_shadows_ops_warmed: false,
             viewport_presented: false,
+            shadow_gpu_ops_since_drain: 0,
         })
     }
 
@@ -2298,6 +2301,7 @@ impl RenderState {
         // reorder by distance to the center.
         self.current_tile = None;
         self.viewport_presented = false;
+        self.shadow_gpu_ops_since_drain = 0;
     }
 
     pub fn start_render_loop(
@@ -2719,6 +2723,23 @@ impl RenderState {
         crate::get_gpu_state().context.flush(None);
     }
 
+    /// Count one expensive drop-shadow GPU pass and soft-drain on the shadow
+    /// cadence. Frame/group shadows re-render many children inside a single
+    /// walker node, so they need tighter flushing than [`Self::drain_partial_gpu_soft`]
+    /// alone (which runs every N tree nodes).
+    #[inline]
+    fn maybe_drain_after_shadow_gpu_op(&mut self) {
+        let every = self.options.partial_gpu_drain_shadow_every_n;
+        if every <= 0 {
+            return;
+        }
+        self.shadow_gpu_ops_since_drain += 1;
+        if self.shadow_gpu_ops_since_drain >= every {
+            self.shadow_gpu_ops_since_drain = 0;
+            Self::drain_partial_gpu_soft();
+        }
+    }
+
     /// Skip all drop/inner shadows in fast mode, or when even a large design-space
     /// shadow would be subpixel. Otherwise filter per shadow via
     /// [`Shadow::is_perceptible_at_scale_for`] (stricter for recursive shapes).
@@ -3136,6 +3157,7 @@ impl RenderState {
             })?;
 
             self.surfaces.canvas(SurfaceId::DropShadows).restore();
+            self.maybe_drain_after_shadow_gpu_op();
             return Ok(());
         }
 
@@ -3179,6 +3201,7 @@ impl RenderState {
             })?;
 
             self.surfaces.canvas(SurfaceId::DropShadows).restore();
+            self.maybe_drain_after_shadow_gpu_op();
             return Ok(());
         }
 
@@ -3260,6 +3283,7 @@ impl RenderState {
             drop_canvas.restore();
         }
 
+        self.maybe_drain_after_shadow_gpu_op();
         Ok(())
     }
 
@@ -3379,6 +3403,7 @@ impl RenderState {
                             )
                         })?;
                         self.surfaces.canvas(SurfaceId::DropShadows).restore();
+                        self.maybe_drain_after_shadow_gpu_op();
                     }
                 }
             }
@@ -3413,6 +3438,7 @@ impl RenderState {
         self.surfaces
             .canvas(SurfaceId::DropShadows)
             .clear(skia::Color::TRANSPARENT);
+        self.maybe_drain_after_shadow_gpu_op();
         Ok(true)
     }
 
@@ -3925,6 +3951,7 @@ impl RenderState {
                 self.current_tile_had_shapes = false;
                 self.tile_atlas_flushed = false;
                 self.drop_shadows_ops_warmed = false;
+                self.shadow_gpu_ops_since_drain = 0;
 
                 let viewer_masked_pass = self.viewer_masked_pass();
 
